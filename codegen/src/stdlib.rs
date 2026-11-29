@@ -22,7 +22,7 @@ pub const NAMESPACE: &str = "std";
 /// Whether `namespace` belongs to the standard library — `std` itself, or
 /// anything beneath it.
 pub fn is_std_namespace(namespace: &str) -> bool {
-    namespace == NAMESPACE || namespace.starts_with("std/")
+    namespace == NAMESPACE || namespace.starts_with("std/") || namespace.starts_with("std::")
 }
 
 /// What a generator should emit, and whether to declare a std dependency.

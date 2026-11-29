@@ -31,7 +31,7 @@ use comline_core::schema::ir::frozen::unit::FrozenUnit;
 
 use crate::connections;
 use crate::features::{self, State};
-use crate::protocol::{EncodingMapping, GenerateRequest};
+use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
 use crate::Resolved;
 
 /// `async = true` on a package where no protocol runs on a connection, so the
@@ -102,23 +102,23 @@ pub fn method_name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
     framings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<Diagnostic> {
-    method_name_clashes_among(schemas, &[], framings)
+    method_name_clashes_among(schemas, Packages::default(), framings)
 }
 
 /// [`method_name_clashes`] for the request: only the protocols its package
 /// reaches ([`connections::reached`]) take part, so a dependency's protocol
 /// that shares a function name with the package's own is no clash.
 pub fn method_name_clashes_in(request: &GenerateRequest) -> Vec<Diagnostic> {
-    method_name_clashes_among(&request.schemas, &request.dependencies, &request.encodings)
+    method_name_clashes_among(&request.schemas, request.packages(), &request.encodings)
 }
 
-/// [`method_name_clashes`] for a package with these `dependencies`.
+/// [`method_name_clashes`] for a package with these `packages`.
 pub fn method_name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     framings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<Diagnostic> {
-    connections::name_clashes_among(schemas, dependencies, framings)
+    connections::name_clashes_among(schemas, packages, framings)
         .into_iter()
         .map(|clash| Diagnostic::new(METHOD_NAME_CLASH, clash.message()).with_unit(clash.second))
         .collect()
@@ -169,7 +169,7 @@ fn async_unused(request: &GenerateRequest) -> Option<Diagnostic> {
 fn framings_in_use(request: &GenerateRequest) -> BTreeSet<String> {
     connections::protocols(&request.schemas)
         .filter(|(namespace, name, _, _)| {
-            connections::reached(&request.dependencies, namespace, name)
+            connections::reached(request.packages(), namespace, name)
         })
         .map(|(_, _, parameters, _)| connections::framing_name(parameters))
         .collect()
@@ -206,7 +206,7 @@ fn package_connection(
     request: &GenerateRequest,
     connections_doc: Option<&str>,
 ) -> Option<Diagnostic> {
-    match connections::package_connection_among(&request.schemas, &request.dependencies) {
+    match connections::package_connection_among(&request.schemas, request.packages()) {
         Err(disagreement) => Some(
             Diagnostic::new(
                 NO_PACKAGE_CONNECTION,
@@ -393,6 +393,7 @@ mod tests {
             encodings: BTreeMap::new(),
             facts: None,
             dependencies: vec![],
+            provenance: Default::default(),
         }
     }
 
@@ -754,7 +755,7 @@ mod tests {
         request.dependencies = vec!["localdeps".into()];
         assert!(method_name_clashes_in(&request).is_empty());
         assert!(
-            method_name_clashes_among(&request.schemas, &request.dependencies, &request.encodings)
+            method_name_clashes_among(&request.schemas, request.packages(), &request.encodings)
                 .is_empty()
         );
         assert!(connections::name_clashes_in(&request).is_empty());

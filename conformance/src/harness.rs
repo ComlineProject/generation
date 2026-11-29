@@ -153,13 +153,14 @@ fn request_for(
         encodings: comline_codegen::encodings::official_for(g.language),
         facts: None,
         dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
+        provenance: Default::default(),
     };
     // Only a package that needs them gets facts, as from `comline generation`:
     // the package's own, a dependency's protocols having their own package's.
     if comline_codegen::facts::needed_in(&request) {
         let own: Vec<_> = schemas
             .iter()
-            .filter(|(namespace, _)| !connections::is_dependency(&request.dependencies, namespace))
+            .filter(|(namespace, _)| !connections::is_dependency(request.packages(), namespace))
             .cloned()
             .collect();
         request.facts = Some(crate::facts_for(&own, &wire_format));

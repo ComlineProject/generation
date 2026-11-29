@@ -30,12 +30,13 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
         encodings: comline_codegen::encodings::official_for(language),
         facts: None,
         dependencies,
+        provenance: Default::default(),
     };
     if facts::needed_in(&req) {
         let own: Vec<_> = fx
             .schemas
             .iter()
-            .filter(|(namespace, _)| !connections::is_dependency(&req.dependencies, namespace))
+            .filter(|(namespace, _)| !connections::is_dependency(req.packages(), namespace))
             .cloned()
             .collect();
         req.facts = Some(facts_for(&own, wire_format));

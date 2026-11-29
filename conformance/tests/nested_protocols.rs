@@ -25,6 +25,7 @@ fn request(fx: &Fixture) -> GenerateRequest {
         encodings: comline_codegen::encodings::official_for("rust"),
         facts: None,
         dependencies: vec![],
+        provenance: Default::default(),
     };
     assert!(facts::needed_in(&req));
     req.facts = Some(facts_for(&fx.schemas, "packed@1"));

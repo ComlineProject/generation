@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 
+use comline_codegen::protocol::Packages;
 use comline_codegen::validation::ValidateOnDecode;
 use comline_codegen::{connections, facts, GenerateRequest, PackageMeta, TargetLanguage};
 use comline_conformance::{dependency_and_own_protocols, dependency_protocol, Fixture};
@@ -20,7 +21,7 @@ use comline_core::schema::ir::frozen::unit::FrozenUnit;
 fn request(fx: &Fixture) -> GenerateRequest {
     let dependencies: Vec<String> = fx.dependencies.iter().map(|d| d.to_string()).collect();
     let own: Vec<_> =
-        fx.schemas.iter().filter(|(namespace, _)| !connections::is_dependency(&dependencies, namespace)).cloned().collect();
+        fx.schemas.iter().filter(|(namespace, _)| !connections::is_dependency(Packages::named(&dependencies), namespace)).cloned().collect();
     let encodings = comline_codegen::encodings::official_for("rust");
     let mut req = GenerateRequest {
         mode: fx.mode,
@@ -34,6 +35,7 @@ fn request(fx: &Fixture) -> GenerateRequest {
         encodings,
         facts: None,
         dependencies,
+        provenance: Default::default(),
     };
     if facts::needed_in(&req) {
         req.facts = Some(comline_conformance::facts_for(&own, "packed@1"));
@@ -50,7 +52,7 @@ fn a_package_using_only_a_dependencys_types_needs_no_facts_and_has_no_connection
     assert!(!facts::needed_in(&req));
     assert!(req.facts.is_none());
     facts::check(&req).unwrap();
-    assert_eq!(connections::package_connection_among(&req.schemas, &req.dependencies).unwrap(), None);
+    assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
     assert_eq!(facts::comline2_connection(&req).unwrap(), None);
 }
 
