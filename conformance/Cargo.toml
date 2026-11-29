@@ -13,7 +13,7 @@ publish = false
 # design/runtime-repo-structure.md (rollout step 3).
 
 [dependencies]
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "7b36debcdeffa9ed7e86aeba977347cf67c60d9f" }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "76c34d8cd1fef91750bc9dbec9ecfb54b8a29d39" }
 # Not dev-only: a `Fixture` states the `Mode` it exercises, so the contract
 # types are part of the corpus's own public shape.
 comline-codegen = { path = "../codegen" }

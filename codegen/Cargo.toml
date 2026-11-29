@@ -12,7 +12,7 @@ license = "GPL-3.0-only"
 # The IR only (`default-features = false`): a generator reads frozen IR and
 # never parses, and without core's parser (tree-sitter) a generator binary
 # can be built for `wasm32-wasip1`.
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "7b36debcdeffa9ed7e86aeba977347cf67c60d9f", default-features = false }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "76c34d8cd1fef91750bc9dbec9ecfb54b8a29d39", default-features = false }
 
 eyre = "0.6.8"
 serde_json = "1.0"
@@ -30,4 +30,4 @@ schemars = "=1.2.3"
 jsonschema = { version = "=0.58.6", default-features = false }
 toml = "0.8"
 # The tests compile schemas, so they need core's compiler.
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "7b36debcdeffa9ed7e86aeba977347cf67c60d9f" }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "76c34d8cd1fef91750bc9dbec9ecfb54b8a29d39" }
