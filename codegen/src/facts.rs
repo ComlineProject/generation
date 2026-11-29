@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 
 // Crate Uses
 use crate::connections::{self, PackageConnection, Provider};
-use crate::protocol::{EncodingMapping, GenerateRequest};
+use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
 
 // External Uses
 use comline_core::encodings::{official, EncodingKind};
@@ -100,50 +100,46 @@ pub fn needed_by(encodings: &BTreeMap<String, EncodingMapping>, parameters: &[Fr
 /// exactly as before. A package's dependencies aren't known here, so only
 /// `std`'s protocols are left out; see [`needed_in`].
 pub fn needed(schemas: &[(String, Vec<FrozenUnit>)], encodings: &BTreeMap<String, EncodingMapping>) -> bool {
-    needed_among(schemas, &[], encodings)
+    needed_among(schemas, Packages::default(), encodings)
 }
 
 /// [`needed`] for the request: its dependencies' protocols aren't the
 /// package's to number, so they don't need its facts.
 pub fn needed_in(req: &GenerateRequest) -> bool {
-    needed_among(&req.schemas, &req.dependencies, &req.encodings)
+    needed_among(&req.schemas, req.packages(), &req.encodings)
 }
 
 fn needed_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> bool {
     connections::protocols(schemas).any(|(namespace, name, parameters, _)| {
-        connections::reached(dependencies, namespace, name) && needed_by(encodings, parameters)
+        connections::reached(packages, namespace, name) && needed_by(encodings, parameters)
     })
 }
 
-/// The segments of a namespace, whichever way it is spelled: a request's
-/// schemas are `/`-joined (`chat/admin`, as the CLI builds them from the
-/// schema's path), and the facts' namespaces are `::`-joined (`chat::admin`,
-/// as core's frozen `Namespace` unit joins them). A namespace of one segment
-/// is spelled the same either way.
+/// The segments of a namespace, whichever way it is spelled: a sender's
+/// schemas may still be `/`-joined (`chat/admin`, a path), but the canonical
+/// form, the one the frozen IR, the facts and a request carry, is
+/// `::`-joined (`chat::admin`). A namespace of one segment is spelled the
+/// same either way.
 pub fn namespace_segments(namespace: &str) -> impl Iterator<Item = &str> {
     namespace.split("::").flat_map(|part| part.split('/'))
 }
 
-/// A namespace in the request's spelling, `/`-joined.
+/// A namespace in the canonical form, `::`-joined. Where a generator needs a
+/// path it makes it from [`namespace_segments`].
 pub fn canonical_namespace(namespace: &str) -> String {
-    namespace_segments(namespace).collect::<Vec<_>>().join("/")
+    namespace_segments(namespace).collect::<Vec<_>>().join("::")
 }
 
-/// Whether two namespaces are the same one, whichever way each is spelled
-/// ([`namespace_segments`]). Every comparison of a request's namespace with a
-/// facts' goes through this.
-pub fn same_namespace(a: &str, b: &str) -> bool {
-    namespace_segments(a).eq(namespace_segments(b))
-}
-
-/// The facts of protocol `namespace::name`, if the request has them.
-/// `namespace` is in either spelling ([`same_namespace`]).
+/// The facts of protocol `namespace::name`, if the request has them. The
+/// facts' namespaces are canonical, so `namespace` is put in that form to be
+/// compared with them.
 pub fn protocol<'a>(req_facts: Option<&'a PackageFacts>, namespace: &str, name: &str) -> Option<&'a ProtocolFacts> {
-    req_facts?.protocols.iter().find(|p| same_namespace(&p.namespace, namespace) && p.name == name)
+    let namespace = canonical_namespace(namespace);
+    req_facts?.protocols.iter().find(|p| p.namespace == namespace && p.name == name)
 }
 
 /// How one protocol's calls are addressed on a connection.
@@ -193,7 +189,7 @@ pub fn addressing(
         return positional(&req.schemas, namespace, name, names.len(), by_id);
     }
     let facts = protocol(req.facts.as_ref(), namespace, name)
-        .ok_or_else(|| missing(req.facts.as_ref(), &req.dependencies, namespace, name, parameters))?;
+        .ok_or_else(|| missing(req.facts.as_ref(), req.packages(), namespace, name, parameters))?;
     let numbers: Vec<u16> = names
         .iter()
         .map(|f| {
@@ -236,7 +232,7 @@ pub fn addressing_in(
     parameters: &[FrozenUnit],
     functions: &[FrozenUnit],
 ) -> Result<Addressing> {
-    if connections::reached(&req.dependencies, namespace, name) {
+    if connections::reached(req.packages(), namespace, name) {
         return addressing(req, namespace, name, parameters, functions);
     }
     let functions = functions.iter().filter(|f| matches!(f, FrozenUnit::Function { .. })).count();
@@ -246,7 +242,7 @@ pub fn addressing_in(
 
 fn missing(
     req_facts: Option<&PackageFacts>,
-    dependencies: &[String],
+    packages: Packages<'_>,
     namespace: &str,
     name: &str,
     parameters: &[FrozenUnit],
@@ -263,7 +259,7 @@ fn missing(
              history (run `comline build` first)"
         );
     };
-    if connections::is_dependency(dependencies, namespace) {
+    if connections::is_dependency(packages, namespace) {
         return eyre!(
             "{why}, and the package's facts have none for it: `{namespace}` is a dependency's schema, and a \
              dependency's protocol has its own package's numbers, so it can't be on a connection until core#277"
@@ -298,14 +294,14 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
     }
     let mut problems = vec![];
     for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
-        if !connections::reached(&req.dependencies, namespace, name) || !needed_by(&req.encodings, parameters) {
+        if !connections::reached(req.packages(), namespace, name) || !needed_by(&req.encodings, parameters) {
             continue;
         }
         if let Err(e) = addressing(req, namespace, name, parameters, functions) {
             problems.push(e.to_string());
             continue;
         }
-        let on = connections::on_connection_among(&req.schemas, &req.dependencies, parameters);
+        let on = connections::on_connection_among(&req.schemas, req.packages(), parameters);
         if connections::handshake_name(parameters) == HANDSHAKE_COMLINE2 && !on {
             problems.push(format!(
                 "protocol `{namespace}::{name}` runs `comline@2` off a connection (`{}`), which isn't supported: \
@@ -328,14 +324,14 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
 /// one.
 pub fn comline2_connection(req: &GenerateRequest) -> Result<Option<PackageConnection>> {
     let runs = connections::protocols(&req.schemas).any(|(namespace, name, parameters, _)| {
-        connections::reached(&req.dependencies, namespace, name)
+        connections::reached(req.packages(), namespace, name)
             && connections::handshake_name(parameters) == HANDSHAKE_COMLINE2
-            && connections::on_connection_among(&req.schemas, &req.dependencies, parameters)
+            && connections::on_connection_among(&req.schemas, req.packages(), parameters)
     });
     if !runs {
         return Ok(None);
     }
-    match connections::package_connection_among(&req.schemas, &req.dependencies).map_err(|d| d.reason) {
+    match connections::package_connection_among(&req.schemas, req.packages()).map_err(|d| d.reason) {
         Ok(Some(c)) if c.handshake == HANDSHAKE_COMLINE2 => Ok(Some(c)),
         Ok(_) => Ok(None),
         Err(why) => bail!("`comline@2` runs one handshake per connection, and {why}"),
@@ -372,9 +368,9 @@ impl Comline2Params {
 pub fn comline2_params(req: &GenerateRequest) -> Comline2Params {
     let value = connections::protocols(&req.schemas)
         .find(|(namespace, name, parameters, _)| {
-            connections::reached(&req.dependencies, namespace, name)
+            connections::reached(req.packages(), namespace, name)
                 && connections::handshake_name(parameters) == HANDSHAKE_COMLINE2
-                && connections::on_connection_among(&req.schemas, &req.dependencies, parameters)
+                && connections::on_connection_among(&req.schemas, req.packages(), parameters)
         })
         .map(|(_, _, parameters, _)| HandshakeValue::of_protocol(parameters))
         .unwrap_or_else(|| HandshakeValue::named(HANDSHAKE_COMLINE2));
@@ -457,13 +453,13 @@ pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(V
     for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
-        if !connections::reached(&req.dependencies, namespace, name)
-            || !connections::on_connection_among(&req.schemas, &req.dependencies, parameters)
+        if !connections::reached(req.packages(), namespace, name)
+            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
         {
             continue;
         }
         let p = protocol(Some(facts), namespace, name)
-            .ok_or_else(|| missing(Some(facts), &req.dependencies, namespace, name, parameters))?;
+            .ok_or_else(|| missing(Some(facts), req.packages(), namespace, name, parameters))?;
         let addressing = addressing_in(req, namespace, name, parameters, functions)?;
         let names = functions.iter().filter_map(|f| match f {
             FrozenUnit::Function { name, .. } => Some(name.clone()),
@@ -688,13 +684,13 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
     for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
-        if !connections::reached(&req.dependencies, namespace, name)
-            || !connections::on_connection_among(&req.schemas, &req.dependencies, parameters)
+        if !connections::reached(req.packages(), namespace, name)
+            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
         {
             continue;
         }
         let p = protocol(Some(facts), namespace, name)
-            .ok_or_else(|| missing(Some(facts), &req.dependencies, namespace, name, parameters))?;
+            .ok_or_else(|| missing(Some(facts), req.packages(), namespace, name, parameters))?;
         let addressing = addressing_in(req, namespace, name, parameters, functions)?;
         let names = functions.iter().filter_map(|f| match f {
             FrozenUnit::Function { name, .. } => Some(name.clone()),
@@ -810,6 +806,7 @@ mod tests {
             encodings: BTreeMap::new(),
             facts: None,
             dependencies: vec!["localdeps".into()],
+            provenance: BTreeMap::new(),
         }
     }
 
@@ -898,7 +895,8 @@ mod tests {
     }
 
     /// A package `own` protocols in `chat/admin`, a nested schema, and facts
-    /// as core produces them: `::`-joined, where the request is `/`-joined.
+    /// as core produces them: `::`-joined, where the request is `/`-joined
+    /// (a sender that predates the canonical form).
     fn nested_request(own: &[&str]) -> GenerateRequest {
         let mut req = request(own);
         req.schemas[0].0 = "chat/admin".into();
@@ -912,37 +910,25 @@ mod tests {
     }
 
     #[test]
-    fn namespaces_are_the_same_in_either_spelling() {
-        assert!(same_namespace("chat/admin", "chat::admin"));
-        assert!(same_namespace("chat::admin", "chat/admin"));
-        assert!(same_namespace("chat/admin", "chat/admin"));
-        assert!(same_namespace("chat::admin", "chat::admin"));
-        assert!(same_namespace("chat", "chat"));
-        assert!(same_namespace("a/b::c", "a::b/c"));
-        assert!(!same_namespace("chat/admin", "chat"));
-        assert!(!same_namespace("chat/admin", "chat::user"));
-        assert!(!same_namespace("chat", "chat::admin"));
+    fn a_namespace_has_one_canonical_form() {
+        assert_eq!(canonical_namespace("chat::admin::v2"), "chat::admin::v2");
+        assert_eq!(canonical_namespace("chat/admin"), "chat::admin");
+        assert_eq!(canonical_namespace("a/b::c"), "a::b::c");
+        assert_eq!(canonical_namespace("chat"), "chat");
         // Neither is a prefix match, nor a substring one.
-        assert!(!same_namespace("chat/admin", "chat/administrator"));
-        assert!(!same_namespace("chat:admin", "chat::admin"));
-        assert_eq!(canonical_namespace("chat::admin::v2"), "chat/admin/v2");
-        assert_eq!(canonical_namespace("chat/admin"), "chat/admin");
+        assert_ne!(canonical_namespace("chat/admin"), canonical_namespace("chat/administrator"));
+        assert_ne!(canonical_namespace("chat:admin"), canonical_namespace("chat::admin"));
     }
 
     #[test]
-    fn facts_of_a_nested_namespace_are_found_in_either_spelling() {
-        // Facts `::`-joined, request `/`-joined: what core and the CLI give.
+    fn facts_of_a_nested_namespace_are_found_from_either_spelling_of_the_request() {
+        // Facts in the canonical form, as core produces them.
         let req = nested_request(&["Chat"]);
         let facts = req.facts.as_ref();
         assert_eq!(protocol(facts, "chat/admin", "Chat").map(|p| p.number), Some(7));
         assert_eq!(protocol(facts, "chat::admin", "Chat").map(|p| p.number), Some(7));
         assert!(protocol(facts, "chat", "Chat").is_none());
         assert!(protocol(facts, "chat/admin", "Other").is_none());
-        // And the other way: facts `/`-joined, request `::`-joined.
-        let mut slashed = req.facts.clone().unwrap();
-        slashed.protocols[0].namespace = "chat/admin".into();
-        assert_eq!(protocol(Some(&slashed), "chat::admin", "Chat").map(|p| p.number), Some(7));
-        assert_eq!(protocol(Some(&slashed), "chat/admin", "Chat").map(|p| p.number), Some(7));
     }
 
     #[test]
@@ -959,22 +945,45 @@ mod tests {
         let hello: Vec<_> = protocols.iter().map(|p| (p.namespace.as_str(), p.name.as_str(), p.number)).collect();
         assert_eq!(hello, [("chat/admin", "Chat", 7)]);
 
-        // The same with the facts `/`-joined and the request `::`-joined.
+        // The same with the request in the canonical form, as the CLI sends it.
         let mut req = nested_request(&["Chat"]);
         req.schemas[0].0 = "chat::admin".into();
-        req.facts.as_mut().unwrap().protocols[0].namespace = "chat/admin".into();
         check(&req).unwrap();
     }
 
     #[test]
     fn a_nested_namespace_is_a_dependencys_in_either_spelling() {
         let dependencies = vec!["localdeps".to_string()];
-        assert!(connections::is_dependency(&dependencies, "localdeps/a/b"));
-        assert!(connections::is_dependency(&dependencies, "localdeps::a::b"));
-        assert!(connections::is_dependency(&[], "std::http"));
-        assert!(!connections::is_dependency(&dependencies, "chat::admin"));
-        assert!(!connections::is_dependency(&dependencies, "localdeps"));
-        assert!(!connections::is_dependency(&dependencies, "localdeps2::a"));
+        let packages = Packages::named(&dependencies);
+        assert!(connections::is_dependency(packages, "localdeps/a/b"));
+        assert!(connections::is_dependency(packages, "localdeps::a::b"));
+        assert!(connections::is_dependency(Packages::default(), "std::http"));
+        assert!(!connections::is_dependency(packages, "chat::admin"));
+        assert!(!connections::is_dependency(packages, "localdeps"));
+        assert!(!connections::is_dependency(packages, "localdeps2::a"));
+    }
+
+    #[test]
+    fn provenance_says_what_a_schema_is_without_the_names() {
+        use crate::protocol::Provenance;
+        // The package's own schema is spelled like a dependency's: only
+        // provenance tells them apart.
+        let mut provenance = BTreeMap::new();
+        provenance.insert("greeting::hello".to_string(), Provenance::Own);
+        provenance.insert("shared::greeting".to_string(), Provenance::Dependency("shared".into()));
+        provenance.insert("std::http".to_string(), Provenance::Std);
+        let packages = Packages::of(&[], &provenance);
+        assert!(!connections::is_dependency(packages, "greeting::hello"));
+        assert!(!connections::is_dependency(packages, "greeting/hello"));
+        assert!(connections::is_dependency(packages, "shared/greeting"));
+        assert!(connections::is_dependency(packages, "std::http"));
+        assert!(connections::reached(packages, "greeting::hello", "Chat"));
+        assert!(!connections::reached(packages, "shared::greeting", "Chat"));
+        // A schema it doesn't list is told by the names, as before.
+        let dependencies = vec!["localdeps".to_string()];
+        let packages = Packages::of(&dependencies, &provenance);
+        assert!(connections::is_dependency(packages, "localdeps::a"));
+        assert!(!connections::is_dependency(packages, "api"));
     }
 
     #[test]
@@ -999,12 +1008,12 @@ mod tests {
         let mut req = request(&["Chat"]);
         req.facts = Some(facts_of(&["Chat"]));
         let (namespace, name, parameters, _) = foo(&req);
-        let error = missing(req.facts.as_ref(), &req.dependencies, namespace, name, parameters).to_string();
+        let error = missing(req.facts.as_ref(), req.packages(), namespace, name, parameters).to_string();
         assert!(error.contains("a dependency's schema") && error.contains("core#277"), "{error}");
         assert!(!error.contains("comline build"), "{error}");
 
         // No facts at all is its own message.
-        let error = missing(None, &req.dependencies, "api", "Chat", parameters).to_string();
+        let error = missing(None, req.packages(), "api", "Chat", parameters).to_string();
         assert!(error.contains("carries no facts"), "{error}");
     }
 
@@ -1012,7 +1021,7 @@ mod tests {
     fn the_package_connection_carries_the_packages_protocols_only() {
         let mut req = request(&[]);
         assert_eq!(comline2_connection(&req).unwrap(), None);
-        assert_eq!(connections::package_connection_among(&req.schemas, &req.dependencies).unwrap(), None);
+        assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
 
         req = request(&["Chat"]);
         req.facts = Some(facts_of(&["Chat"]));

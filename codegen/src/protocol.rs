@@ -253,9 +253,102 @@ pub struct GenerateRequest {
     /// sender that predates the field, which leaves only `std` out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dependencies: Vec<String>,
+    /// Which package each schema came from, by its namespace in the canonical
+    /// `::` form (`greeting::hello`): the package's own, a dependency's, or
+    /// `std`'s. This is what [`connections::is_dependency`] and
+    /// [`connections::reached`] read; [`dependencies`](Self::dependencies) is
+    /// what they fall back to for a schema it has no entry for, which is a
+    /// sender that predates it. Empty from such a sender.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provenance: BTreeMap<String, Provenance>,
+}
+
+/// Which package a schema of a request came from (core's
+/// `schema::ir::provenance::Provenance`, on the wire).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provenance {
+    /// The package being generated.
+    Own,
+    /// A dependency, by the name the package gives it.
+    Dependency(String),
+    /// The standard library.
+    Std,
+}
+
+impl From<comline_core::schema::ir::provenance::Provenance> for Provenance {
+    fn from(provenance: comline_core::schema::ir::provenance::Provenance) -> Self {
+        use comline_core::schema::ir::provenance::Provenance as Core;
+        match provenance {
+            Core::Own => Provenance::Own,
+            Core::Dependency(name) => Provenance::Dependency(name),
+            Core::Std => Provenance::Std,
+        }
+    }
+}
+
+/// Where a request's schemas came from, as the functions that tell the
+/// package's own protocols from its dependencies' read it: the request's
+/// provenance, and the names it falls back to without one. Cheap to copy; made
+/// by [`GenerateRequest::packages`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Packages<'a> {
+    provenance: Option<&'a BTreeMap<String, Provenance>>,
+    dependencies: &'a [String],
+}
+
+impl<'a> Packages<'a> {
+    /// Only the names a package gives its dependencies: what a request from a
+    /// sender that predates provenance has. `std` is always one.
+    pub fn named(dependencies: &'a [String]) -> Self {
+        Packages { provenance: None, dependencies }
+    }
+
+    /// A request's provenance, and the names it falls back to for a schema
+    /// the provenance has no entry for.
+    pub fn of(dependencies: &'a [String], provenance: &'a BTreeMap<String, Provenance>) -> Self {
+        Packages { provenance: Some(provenance), dependencies }
+    }
+
+    /// Whether the schema `namespace` (in either spelling) is a dependency's
+    /// or `std`'s, rather than the package's own.
+    pub fn is_dependency(&self, namespace: &str) -> bool {
+        let namespace = crate::facts::canonical_namespace(namespace);
+        if let Some(provenance) = self.provenance.and_then(|all| all.get(&namespace)) {
+            return *provenance != Provenance::Own;
+        }
+        if crate::stdlib::is_std_namespace(&namespace) {
+            return true;
+        }
+        namespace
+            .split_once("::")
+            .is_some_and(|(first, _)| self.dependencies.iter().any(|d| d == first))
+    }
 }
 
 impl GenerateRequest {
+    /// Where the request's schemas came from.
+    pub fn packages(&self) -> Packages<'_> {
+        Packages { provenance: Some(&self.provenance), dependencies: &self.dependencies }
+    }
+
+    /// The request with each schema's namespace in the form a generator
+    /// works with, as a path (`chat/admin`), made from its segments; borrowed
+    /// when they all are already. The request itself carries the canonical
+    /// form, `::`-joined (`chat::admin`), as the frozen IR and the facts do;
+    /// a generator that needs a path for a file makes it from the segments,
+    /// and this is where that is done once for all of them.
+    pub fn in_path_form(&self) -> std::borrow::Cow<'_, GenerateRequest> {
+        if !self.schemas.iter().any(|(namespace, _)| namespace.contains("::")) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut request = self.clone();
+        for (namespace, _) in &mut request.schemas {
+            *namespace = crate::facts::namespace_segments(namespace).collect::<Vec<_>>().join("/");
+        }
+        std::borrow::Cow::Owned(request)
+    }
+
     /// The target's version, parsed.
     pub fn version(&self) -> Result<LangVersion> {
         LangVersion::parse(&self.target.version).ok_or_else(|| {
@@ -597,7 +690,8 @@ fn generate(registry: &Registry, req: &GenerateRequest) -> Response {
         Ok(resolved) => resolved,
         Err(e) => return error(e.to_string()),
     };
-    match catch_unwind(AssertUnwindSafe(|| (resolved.generator.generate)(req))) {
+    let req = req.in_path_form();
+    match catch_unwind(AssertUnwindSafe(|| (resolved.generator.generate)(&req))) {
         Ok(Ok(files)) => Response::Generate(Generated {
             files: files.into_iter().map(FileOut::from).collect(),
             diagnostics: vec![],
@@ -662,6 +756,21 @@ mod tests {
         ]
     }
 
+    #[test]
+    fn a_requests_namespaces_are_made_paths_from_their_segments() {
+        use std::borrow::Cow;
+        let mut r = gen_request();
+        r.schemas = vec![("api".into(), vec![]), ("chat::admin".into(), vec![]), ("chat/user".into(), vec![])];
+        let paths = r.in_path_form();
+        let names: Vec<_> = paths.schemas.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["api", "chat/admin", "chat/user"]);
+        // The request itself is untouched, and one already in path form is
+        // not copied.
+        assert_eq!(r.schemas[1].0, "chat::admin");
+        r.schemas.remove(1);
+        assert!(matches!(r.in_path_form(), Cow::Borrowed(_)));
+    }
+
     fn gen_request() -> GenerateRequest {
         GenerateRequest {
             mode: Mode::Lib,
@@ -689,6 +798,7 @@ mod tests {
             )]),
             facts: None,
             dependencies: vec!["localdeps".into()],
+            provenance: Default::default(),
         }
     }
 
@@ -949,6 +1059,7 @@ mod tests {
                 encodings: BTreeMap::new(),
                 facts: None,
                 dependencies: vec![],
+                provenance: Default::default(),
                 ..r
             }
         );

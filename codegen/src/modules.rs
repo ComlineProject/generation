@@ -93,8 +93,8 @@ impl<'a> NamespaceTree<'a> {
     ) -> Result<Self> {
         let mut root = Self::empty();
         for (namespace, units) in schemas {
-            let mut segments = namespace.split('/');
-            if let Some(first) = segments.clone().next() {
+            let segments: Vec<&str> = crate::facts::namespace_segments(namespace).collect();
+            if let Some(first) = segments.first().copied() {
                 if layout.reserved_roots().contains(&first) {
                     bail!(
                         "can't generate `{namespace}`: {}",
@@ -103,7 +103,7 @@ impl<'a> NamespaceTree<'a> {
                 }
             }
             let mut node = &mut root;
-            for segment in segments.by_ref() {
+            for segment in segments {
                 node = node
                     .children
                     .entry(segment.to_string())

@@ -42,7 +42,7 @@
 //! ([`reached`]), so the package connection leaves them out: they're
 //! generated as types, but never addressed, checked or served on it.
 
-use crate::protocol::{EncodingMapping, GenerateRequest};
+use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
 use std::collections::BTreeMap;
 
 use comline_core::encodings::{official, EncodingKind};
@@ -139,15 +139,15 @@ pub fn handshake_value(parameters: &[FrozenUnit]) -> HandshakeValue {
 /// both ways and name the protocol, or they go both ways without naming it
 /// and some protocol on the framing is client-provided (see the module).
 pub fn on_connection(schemas: &[(String, Vec<FrozenUnit>)], parameters: &[FrozenUnit]) -> bool {
-    on_connection_among(schemas, &[], parameters)
+    on_connection_among(schemas, Packages::default(), parameters)
 }
 
-/// [`on_connection`] for a package with these `dependencies`: a protocol it
+/// [`on_connection`] for a package with these `packages`: a protocol it
 /// doesn't [`reach`](reached) doesn't make the others share a connection by
 /// being client-provided.
 pub fn on_connection_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     parameters: &[FrozenUnit],
 ) -> bool {
     if Provider::of(parameters) != Provider::Server {
@@ -162,7 +162,7 @@ pub fn on_connection_among(
     if profile.both_directions() != Some(true) {
         return false;
     }
-    profile.names_protocol() == Some(true) || client_provided_on(schemas, dependencies, &name)
+    profile.names_protocol() == Some(true) || client_provided_on(schemas, packages, &name)
 }
 
 /// Whether any protocol the package reaches, in `schemas`, on the framing
@@ -170,32 +170,26 @@ pub fn on_connection_among(
 /// framing's frames don't name the protocol.
 fn client_provided_on(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     name: &str,
 ) -> bool {
     protocols(schemas).any(|(namespace, protocol, parameters, _)| {
-        reached(dependencies, namespace, protocol)
+        reached(packages, namespace, protocol)
             && framing_name(parameters) == name
             && Provider::of(parameters) != Provider::Server
     })
 }
 
-/// Whether the schema `namespace` is a dependency's rather than the
-/// package's own: `std`, or one of the `dependencies` (the names the package
-/// gives them) with a module beneath it. This is how core splits a version's
-/// compiled schemas (`comline_core::compat::dependency_names`, which also
-/// counts `std` as one): a dependency's schemas are prefixed with its name.
+/// Whether the schema `namespace` is a dependency's or `std`'s rather than
+/// the package's own, as the request's provenance says
+/// ([`GenerateRequest::provenance`]). A request from a sender that predates
+/// provenance has the names the package gives its dependencies instead, and
+/// a schema is then a dependency's when its namespace has one of them as the
+/// first of at least two segments (`std` always counts).
 ///
-/// The namespace is in either spelling (`localdeps/a` or `localdeps::a`,
-/// [`crate::facts::same_namespace`]).
-pub fn is_dependency(dependencies: &[String], namespace: &str) -> bool {
-    let namespace = crate::facts::canonical_namespace(namespace);
-    if crate::stdlib::is_std_namespace(&namespace) {
-        return true;
-    }
-    namespace
-        .split_once('/')
-        .is_some_and(|(first, _)| dependencies.iter().any(|d| d == first))
+/// The namespace is in either spelling (`localdeps/a` or `localdeps::a`).
+pub fn is_dependency(packages: Packages<'_>, namespace: &str) -> bool {
+    packages.is_dependency(namespace)
 }
 
 /// Whether the package reaches the protocol `namespace::name`, so that it's
@@ -204,8 +198,8 @@ pub fn is_dependency(dependencies: &[String], namespace: &str) -> bool {
 /// recorded in the facts, and the dependency's numbers with it). Until then
 /// a dependency's protocol is generated as a type, and is never addressed,
 /// checked, or put on the package's connection.
-pub fn reached(dependencies: &[String], namespace: &str, _name: &str) -> bool {
-    !is_dependency(dependencies, namespace)
+pub fn reached(packages: Packages<'_>, namespace: &str, _name: &str) -> bool {
+    !is_dependency(packages, namespace)
 }
 
 /// Why a framing keeps a protocol that isn't client-provided off a
@@ -277,23 +271,23 @@ pub fn check(
     schemas: &[(String, Vec<FrozenUnit>)],
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Result<()> {
-    check_among(schemas, &[], encodings)
+    check_among(schemas, Packages::default(), encodings)
 }
 
 /// [`check`] for the request: only the protocols its package
 /// [`reached`] take part, so a dependency's protocol that shares a function
 /// name with the package's own doesn't refuse it.
 pub fn check_in(req: &GenerateRequest) -> Result<()> {
-    check_among(&req.schemas, &req.dependencies, &req.encodings)
+    check_among(&req.schemas, req.packages(), &req.encodings)
 }
 
-/// [`check`] for a package with these `dependencies`.
+/// [`check`] for a package with these `packages`.
 pub fn check_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Result<()> {
-    let problems = bare_name_clashes_among(schemas, dependencies, encodings);
+    let problems = bare_name_clashes_among(schemas, packages, encodings);
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
@@ -305,21 +299,21 @@ pub fn bare_name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<String> {
-    bare_name_clashes_among(schemas, &[], encodings)
+    bare_name_clashes_among(schemas, Packages::default(), encodings)
 }
 
 /// [`bare_name_clashes`] for the request, as [`check_in`] counts them.
 pub fn bare_name_clashes_in(req: &GenerateRequest) -> Vec<String> {
-    bare_name_clashes_among(&req.schemas, &req.dependencies, &req.encodings)
+    bare_name_clashes_among(&req.schemas, req.packages(), &req.encodings)
 }
 
-/// [`bare_name_clashes`] for a package with these `dependencies`.
+/// [`bare_name_clashes`] for a package with these `packages`.
 pub fn bare_name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<String> {
-    name_clashes_among(schemas, dependencies, encodings)
+    name_clashes_among(schemas, packages, encodings)
         .iter()
         .map(NameClash::message)
         .collect()
@@ -364,21 +358,21 @@ pub fn name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<NameClash> {
-    name_clashes_among(schemas, &[], encodings)
+    name_clashes_among(schemas, Packages::default(), encodings)
 }
 
 /// [`name_clashes`] for the request, as [`check_in`] counts them.
 pub fn name_clashes_in(req: &GenerateRequest) -> Vec<NameClash> {
-    name_clashes_among(&req.schemas, &req.dependencies, &req.encodings)
+    name_clashes_among(&req.schemas, req.packages(), &req.encodings)
 }
 
-/// [`name_clashes`] for a package with these `dependencies`: a protocol it
+/// [`name_clashes`] for a package with these `packages`: a protocol it
 /// doesn't [`reach`](reached) is on none of its connections, so it clashes
 /// with nothing, and its client-provided `jsonrpc` protocol doesn't put the
 /// package's own on a connection.
 pub fn name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
     encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Vec<NameClash> {
     let mut problems = Vec::new();
@@ -393,9 +387,9 @@ pub fn name_clashes_among(
             let bare = crate::encodings::names_calls(encodings, &framing)
                 && MethodNames::of_protocol(parameters) == MethodNames::Bare;
             if !bare
-                || !reached(dependencies, namespace, name)
+                || !reached(packages, namespace, name)
                 || !provides.contains(&Provider::of(parameters))
-                || !on_connection_among(schemas, dependencies, parameters)
+                || !on_connection_among(schemas, packages, parameters)
             {
                 continue;
             }
@@ -478,21 +472,21 @@ pub struct Disagreement {
 pub fn package_connection_of(
     schemas: &[(String, Vec<FrozenUnit>)],
 ) -> Result<Option<PackageConnection>, Disagreement> {
-    package_connection_among(schemas, &[])
+    package_connection_among(schemas, Packages::default())
 }
 
-/// [`package_connection_of`] for a package with these `dependencies` (the
+/// [`package_connection_of`] for a package with these `packages` (the
 /// request's): only the protocols it [`reached`] are on its connection, so a
 /// dependency's, which its own package numbers and the handshake has no
 /// place for, don't share it and can't disagree with it.
 pub fn package_connection_among(
     schemas: &[(String, Vec<FrozenUnit>)],
-    dependencies: &[String],
+    packages: Packages<'_>,
 ) -> Result<Option<PackageConnection>, Disagreement> {
     let on: Vec<_> = protocols(schemas)
         .filter(|(namespace, name, parameters, _)| {
-            reached(dependencies, namespace, name)
-                && on_connection_among(schemas, dependencies, parameters)
+            reached(packages, namespace, name)
+                && on_connection_among(schemas, packages, parameters)
         })
         .collect();
     let Some((first_ns, first, first_parameters, _)) = on.first() else {
@@ -986,18 +980,18 @@ mod tests {
     #[test]
     fn a_dependencys_protocols_are_not_reached() {
         let dependencies = vec!["localdeps".to_string()];
-        assert!(is_dependency(&dependencies, "localdeps/greeting"));
-        assert!(is_dependency(&dependencies, "localdeps/a/b"));
-        assert!(is_dependency(&[], "std/http"));
+        assert!(is_dependency(Packages::named(&dependencies), "localdeps/greeting"));
+        assert!(is_dependency(Packages::named(&dependencies), "localdeps/a/b"));
+        assert!(is_dependency(Packages::default(), "std/http"));
         // Not by a name that only starts the same, nor by a schema that has
         // the dependency's name and no module beneath it.
-        assert!(!is_dependency(&dependencies, "localdeps2/greeting"));
-        assert!(!is_dependency(&dependencies, "localdeps"));
-        assert!(!is_dependency(&dependencies, "api/localdeps"));
+        assert!(!is_dependency(Packages::named(&dependencies), "localdeps2/greeting"));
+        assert!(!is_dependency(Packages::named(&dependencies), "localdeps"));
+        assert!(!is_dependency(Packages::named(&dependencies), "api/localdeps"));
         // Without being told, only `std` is one.
-        assert!(!is_dependency(&[], "localdeps/greeting"));
-        assert!(reached(&dependencies, "api", "Chat"));
-        assert!(!reached(&dependencies, "localdeps/greeting", "Foo"));
+        assert!(!is_dependency(Packages::default(), "localdeps/greeting"));
+        assert!(reached(Packages::named(&dependencies), "api", "Chat"));
+        assert!(!reached(Packages::named(&dependencies), "localdeps/greeting", "Foo"));
     }
 
     /// A dependency's protocol on a framing of its own, or with other
@@ -1020,7 +1014,7 @@ mod tests {
         let err = package_connection(&schemas).unwrap_err();
         assert!(err.contains("`localdeps/greeting::Foo`"), "{err}");
         // Left out, `Chat` is on its own connection.
-        let connection = package_connection_among(&schemas, &dependencies).unwrap().unwrap();
+        let connection = package_connection_among(&schemas, Packages::named(&dependencies)).unwrap().unwrap();
         assert_eq!(connection.framing, "datagram@3");
         let served: Vec<_> = connection.server.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(served, ["Chat"]);
@@ -1036,7 +1030,7 @@ mod tests {
             ),
         ];
         assert!(on_connection(&schemas, &own));
-        assert!(!on_connection_among(&schemas, &dependencies, &own));
+        assert!(!on_connection_among(&schemas, Packages::named(&dependencies), &own));
     }
 
     /// A dependency's `jsonrpc` protocol with a function the package's own has
@@ -1065,9 +1059,9 @@ mod tests {
         assert_eq!(counted[0].second, "localdeps/greeting::Greeter");
         assert!(check(&schemas, &none).is_err());
         // Reached ones only: it's no clash.
-        assert!(name_clashes_among(&schemas, &dependencies, &none).is_empty());
-        assert!(bare_name_clashes_among(&schemas, &dependencies, &none).is_empty());
-        assert!(check_among(&schemas, &dependencies, &none).is_ok());
+        assert!(name_clashes_among(&schemas, Packages::named(&dependencies), &none).is_empty());
+        assert!(bare_name_clashes_among(&schemas, Packages::named(&dependencies), &none).is_empty());
+        assert!(check_among(&schemas, Packages::named(&dependencies), &none).is_ok());
 
         // A dependency's client-provided protocol is the only thing that puts
         // the package's own on a connection: without it they're lockstep.
@@ -1079,7 +1073,7 @@ mod tests {
             theirs(vec![with_functions("Events", client(), &["notify"])]),
         ];
         assert_eq!(name_clashes(&schemas, &none).len(), 1);
-        assert!(name_clashes_among(&schemas, &dependencies, &none).is_empty());
+        assert!(name_clashes_among(&schemas, Packages::named(&dependencies), &none).is_empty());
 
         // Two of the package's own still clash, with a dependency's alongside.
         let schemas = vec![
@@ -1090,14 +1084,14 @@ mod tests {
             ]),
             theirs(vec![with_functions("Greeter", jsonrpc(), &["send"])]),
         ];
-        let found = name_clashes_among(&schemas, &dependencies, &none);
+        let found = name_clashes_among(&schemas, Packages::named(&dependencies), &none);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(
             (found[0].first.as_str(), found[0].second.as_str()),
             ("api::Chat", "api::Admin")
         );
         assert_eq!(found[0].side, "server");
-        assert!(check_among(&schemas, &dependencies, &none).is_err());
+        assert!(check_among(&schemas, Packages::named(&dependencies), &none).is_err());
     }
 
     #[test]
