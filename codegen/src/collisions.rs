@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 
 use eyre::{bail, Result};
 
@@ -58,13 +59,13 @@ pub fn declared_names(units: &[FrozenUnit]) -> BTreeMap<&str, &'static str> {
     units
         .iter()
         .filter_map(|unit| match unit {
-            FrozenUnit::Struct { name, .. } => Some((name.as_str(), "struct")),
-            FrozenUnit::Enum { name, .. } => Some((name.as_str(), "enum")),
-            FrozenUnit::Error { name, .. } => Some((name.as_str(), "error")),
-            FrozenUnit::Protocol { name, .. } => Some((name.as_str(), "protocol")),
-            FrozenUnit::Constant { name, .. } => Some((name.as_str(), "const")),
-            FrozenUnit::Validator { name, .. } => Some((name.as_str(), "validator")),
-            FrozenUnit::TypeAlias { name, .. } => Some((name.as_str(), "type alias")),
+            FrozenUnit::Struct(unit_items::Struct { name, .. }) => Some((name.as_str(), "struct")),
+            FrozenUnit::Enum(unit_items::Enum { name, .. }) => Some((name.as_str(), "enum")),
+            FrozenUnit::Error(unit_items::Error { name, .. }) => Some((name.as_str(), "error")),
+            FrozenUnit::Protocol(unit_items::Protocol { name, .. }) => Some((name.as_str(), "protocol")),
+            FrozenUnit::Constant(unit_items::Constant { name, .. }) => Some((name.as_str(), "const")),
+            FrozenUnit::Validator(unit_items::Validator { name, .. }) => Some((name.as_str(), "validator")),
+            FrozenUnit::TypeAlias(unit_items::TypeAlias { name, .. }) => Some((name.as_str(), "type alias")),
             _ => None,
         })
         .collect()
@@ -116,7 +117,7 @@ mod tests {
     use super::*;
 
     fn error_unit(name: &str) -> FrozenUnit {
-        FrozenUnit::Error {
+        FrozenUnit::Error(unit_items::Error {
             docstring: None,
             parameters: vec![],
             ordinal: 0,
@@ -127,17 +128,17 @@ mod tests {
             span: None,
             message_span: None,
             uninterpolated: vec![],
-        }
+        })
     }
 
     fn struct_unit(name: &str) -> FrozenUnit {
-        FrozenUnit::Struct {
+        FrozenUnit::Struct(unit_items::Struct {
             docstring: None,
             parameters: vec![],
             name: name.to_string(),
             fields: vec![],
             span: (0, 1),
-        }
+        })
     }
 
     #[test]

@@ -12,6 +12,7 @@ use comline_codegen::{connections, facts, GenerateRequest, PackageMeta, TargetLa
 use comline_conformance::{corpus, facts_for, Fixture};
 use comline_core::schema::idl::annotations::DEFAULT_FORMAT;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 
 /// The request a generator for `language` gets for `fx`, as the harness
 /// builds it: with the facts of the package's own schemas when they're needed.
@@ -113,7 +114,7 @@ fn subset() -> (GenerateRequest, connections::PackageConnection) {
 fn only(req: &GenerateRequest, keep: &[&str]) -> GenerateRequest {
     let mut reduced = req.clone();
     for (_, units) in &mut reduced.schemas {
-        units.retain(|u| !matches!(u, FrozenUnit::Protocol { name, .. } if !keep.contains(&name.as_str())));
+        units.retain(|u| !matches!(u, FrozenUnit::Protocol(unit_items::Protocol { name, .. }) if !keep.contains(&name.as_str())));
     }
     reduced.facts.as_mut().unwrap().protocols.retain(|p| keep.contains(&p.name.as_str()));
     reduced

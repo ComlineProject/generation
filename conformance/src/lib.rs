@@ -20,6 +20,7 @@ pub mod harness;
 use comline_codegen::validation::ValidateOnDecode;
 use comline_codegen::Mode;
 use comline_core::schema::ir::frozen::types::{Literal, PrimitiveType, TypeRef};
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::ir::frozen::unit::{ConfigValue, FrozenArgument, FrozenUnit, Guarantee};
 
 /// One package: every schema in it, and the request knobs it exists to
@@ -162,13 +163,13 @@ fn bounds() -> Fixture {
         "bounds",
         "conformance",
         vec![
-            FrozenUnit::TypeAlias {
+            FrozenUnit::TypeAlias(unit_items::TypeAlias {
                 docstring: None,
                 parameters: vec![],
                 name: "Name".to_string(),
                 target: type_of("char[max 32]"),
                 span: (0, 0),
-            },
+            }),
             structure(
                 "Customer",
                 vec![
@@ -179,13 +180,13 @@ fn bounds() -> Fixture {
                     field("scores", "u32[max 10]", false),
                 ],
             ),
-            FrozenUnit::Struct {
+            FrozenUnit::Struct(unit_items::Struct {
                 docstring: None,
                 parameters: vec![FrozenUnit::Property { name: "max_depth".to_string(), value: ConfigValue::Integer(16) }],
                 name: "Node".to_string(),
                 fields: vec![field("label", "char[max 64]", false), field("children", "Node[max 4]", false)],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -220,7 +221,7 @@ fn type_of(written: &str) -> TypeRef {
 }
 
 fn field(name: &str, ty: &str, optional: bool) -> FrozenUnit {
-    FrozenUnit::Field {
+    FrozenUnit::Field(unit_items::Field {
         docstring: None,
         parameters: vec![],
         optional,
@@ -228,17 +229,17 @@ fn field(name: &str, ty: &str, optional: bool) -> FrozenUnit {
         ty: type_of(ty),
         default: None,
         span: (0, 0),
-    }
+    })
 }
 
 fn structure(name: &str, fields: Vec<FrozenUnit>) -> FrozenUnit {
-    FrozenUnit::Struct {
+    FrozenUnit::Struct(unit_items::Struct {
         docstring: None,
         parameters: vec![],
         name: name.to_string(),
         fields,
         span: (0, 0),
-    }
+    })
 }
 
 fn variant(name: &str) -> FrozenUnit {
@@ -260,7 +261,7 @@ fn function(
     ret: Option<&str>,
     throws: Vec<u16>,
 ) -> FrozenUnit {
-    FrozenUnit::Function {
+    FrozenUnit::Function(unit_items::Function {
         docstring: String::new(),
         parameters: vec![],
         name: name.to_string(),
@@ -268,14 +269,14 @@ fn function(
         _return: ret.map(type_of),
         throws,
         span: (0, 0),
-    }
+    })
 }
 
 /// A local `error`, ordinal assigned by the fixture itself (mirroring what
 /// `plan_error_space` would freeze from a real schema — see
 /// `core::schema::ir::compiler::interpreter::incremental`).
 fn error(ordinal: u16, name: &str) -> FrozenUnit {
-    FrozenUnit::Error {
+    FrozenUnit::Error(unit_items::Error {
         docstring: None,
         parameters: vec![],
         ordinal,
@@ -286,14 +287,14 @@ fn error(ordinal: u16, name: &str) -> FrozenUnit {
         span: Some((0, 0)),
         message_span: None,
         uninterpolated: vec![],
-    }
+    })
 }
 
 /// A `use` declaration as core freezes it: one leaf entry per bound name,
 /// its path `::`-joined. `alias` is `Some` for `use path as Alias`; a glob is
 /// the path with a trailing `::*`, which binds no name on its own.
 fn import(path: &str, alias: Option<&str>) -> FrozenUnit {
-    FrozenUnit::Import(path.to_string(), alias.map(str::to_string), (0, 0))
+    FrozenUnit::Import(unit_items::Import { path: path.to_string(), alias: alias.map(str::to_string), span: (0, 0) })
 }
 
 // ── fixtures ────────────────────────────────────────────────────────────────
@@ -338,12 +339,12 @@ fn enum_basic() -> Fixture {
     Fixture::one(
         "enum_basic",
         "conformance",
-        vec![FrozenUnit::Enum {
+        vec![FrozenUnit::Enum(unit_items::Enum {
             docstring: None,
             name: "State".to_string(),
             variants: vec![variant("Pending"), variant("Active"), variant("Closed")],
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -377,7 +378,7 @@ fn protocol() -> Fixture {
                 vec![field("id", "s32", false), field("name", "string", false)],
             ),
             error(0, "NotFound"),
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "Conformance protocol".to_string(),
                 parameters: vec![],
                 name: "Service".to_string(),
@@ -397,7 +398,7 @@ fn protocol() -> Fixture {
                     ),
                 ],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -420,7 +421,7 @@ fn protocol() -> Fixture {
 ///   corpus.
 fn error_shapes() -> Fixture {
     let with_message =
-        |ordinal: u16, name: &str, message: &str, fields: Vec<FrozenUnit>| FrozenUnit::Error {
+        |ordinal: u16, name: &str, message: &str, fields: Vec<FrozenUnit>| FrozenUnit::Error(unit_items::Error {
             docstring: None,
             parameters: vec![],
             ordinal,
@@ -431,7 +432,7 @@ fn error_shapes() -> Fixture {
             span: Some((0, 0)),
             message_span: None,
             uninterpolated: vec![],
-        };
+        });
 
     Fixture::one(
         "error_shapes",
@@ -444,7 +445,7 @@ fn error_shapes() -> Fixture {
                 vec![field("limit", "u32", false)],
             ),
             with_message(2, "Denied", "denied", vec![]),
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "Throws more than one error".to_string(),
                 parameters: vec![],
                 name: "Multi".to_string(),
@@ -455,8 +456,8 @@ fn error_shapes() -> Fixture {
                     vec![2, 1], // `! Denied, TooLong` — declaration order
                 )],
                 span: (0, 0),
-            },
-            FrozenUnit::Protocol {
+            }),
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "Nothing here can fail".to_string(),
                 parameters: vec![],
                 name: "Quiet".to_string(),
@@ -465,7 +466,7 @@ fn error_shapes() -> Fixture {
                     function("hush", vec![], None, vec![]),
                 ],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -492,13 +493,13 @@ fn constant() -> Fixture {
     Fixture::one(
         "constant",
         "conformance",
-        vec![FrozenUnit::Constant {
+        vec![FrozenUnit::Constant(unit_items::Constant {
             docstring: None,
             name: "MAX_RETRIES".to_string(),
             ty: TypeRef::Primitive(PrimitiveType::U8),
             value: Some(Literal::Integer(5)),
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -523,13 +524,13 @@ fn shapes() -> Fixture {
                     field("maybe_rgba", "u8[4]", true),
                 ],
             ),
-            FrozenUnit::Constant {
+            FrozenUnit::Constant(unit_items::Constant {
                 docstring: None,
                 name: "SCALE".to_string(),
                 ty: TypeRef::Primitive(PrimitiveType::F32),
                 value: Some(Literal::Integer(2)),
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -761,16 +762,16 @@ fn unions() -> Fixture {
         "unions",
         "conformance",
         vec![
-            FrozenUnit::TypeAlias {
+            FrozenUnit::TypeAlias(unit_items::TypeAlias {
                 docstring: None,
                 parameters: vec![],
                 name: "Id".to_string(),
                 target: either.clone(),
                 span: (0, 0),
-            },
+            }),
             structure(
                 "Lookup",
-                vec![FrozenUnit::Field {
+                vec![FrozenUnit::Field(unit_items::Field {
                     docstring: None,
                     parameters: vec![],
                     optional: false,
@@ -778,7 +779,7 @@ fn unions() -> Fixture {
                     ty: either,
                     default: None,
                     span: (0, 0),
-                }],
+                })],
             ),
         ],
     )
@@ -802,7 +803,7 @@ fn framing_jsonrpc() -> Fixture {
     Fixture::one(
         "framing_jsonrpc",
         "conformance",
-        vec![FrozenUnit::Protocol {
+        vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Speaks JSON-RPC".to_string(),
             parameters: vec![FrozenUnit::Property {
                 name: "framing".to_string(),
@@ -811,7 +812,7 @@ fn framing_jsonrpc() -> Fixture {
             name: "Rpc".to_string(),
             functions: vec![function("ping", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -821,7 +822,7 @@ fn framing_datagram3() -> Fixture {
     Fixture::one(
         "framing_datagram3",
         "conformance",
-        vec![FrozenUnit::Protocol {
+        vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Calls by wire number".to_string(),
             parameters: vec![FrozenUnit::Property {
                 name: "framing".to_string(),
@@ -833,7 +834,7 @@ fn framing_datagram3() -> Fixture {
                 function("reset", vec![], None, vec![]),
             ],
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -842,7 +843,7 @@ fn handshake_comline2() -> Fixture {
     Fixture::one(
         "handshake_comline2",
         "conformance",
-        vec![FrozenUnit::Protocol {
+        vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Checks compatibility by facts".to_string(),
             parameters: vec![
                 FrozenUnit::Property {
@@ -863,7 +864,7 @@ fn handshake_comline2() -> Fixture {
                 function("leave", vec![], None, vec![]),
             ],
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -887,14 +888,14 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
     let mut number = 0u16;
     for (namespace, units) in schemas {
         for unit in units {
-            let FrozenUnit::Protocol { name, parameters, functions, .. } = unit else { continue };
+            let FrozenUnit::Protocol(unit_items::Protocol { name, parameters, functions, .. }) = unit else { continue };
             add("framing", &comline_codegen::connections::framing_name(parameters), Default::default());
             let handshake = comline_codegen::connections::handshake_value(parameters);
             add("handshake", &handshake.name, handshake.wire_params());
             let names: Vec<&str> = functions
                 .iter()
                 .filter_map(|f| match f {
-                    FrozenUnit::Function { name, .. } => Some(name.as_str()),
+                    FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.as_str()),
                     _ => None,
                 })
                 .collect();
@@ -992,7 +993,7 @@ pub fn nested_protocol() -> Fixture {
 /// whole one. (`tests/hello_entries.rs` checks what every generator builds
 /// from; the goldens hold each generator's own output.)
 fn connections_subset() -> Fixture {
-    let protocol = |name: &str, provider: &str, functions: Vec<FrozenUnit>| FrozenUnit::Protocol {
+    let protocol = |name: &str, provider: &str, functions: Vec<FrozenUnit>| FrozenUnit::Protocol(unit_items::Protocol {
         docstring: String::new(),
         parameters: [
             // `Server` is the default and isn't written.
@@ -1018,7 +1019,7 @@ fn connections_subset() -> Fixture {
         name: name.to_string(),
         functions,
         span: (0, 0),
-    };
+    });
     Fixture::package(
         "connections_subset",
         vec![
@@ -1069,7 +1070,7 @@ fn dependency_greeting(units: Vec<FrozenUnit>) -> (String, Vec<FrozenUnit>) {
 
 /// A protocol with the framing and handshake core writes by default.
 fn defaulted_protocol(name: &str) -> FrozenUnit {
-    FrozenUnit::Protocol {
+    FrozenUnit::Protocol(unit_items::Protocol {
         docstring: String::new(),
         parameters: vec![
             FrozenUnit::Property {
@@ -1084,7 +1085,7 @@ fn defaulted_protocol(name: &str) -> FrozenUnit {
         name: name.to_string(),
         functions: vec![function("greet", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
         span: (0, 0),
-    }
+    })
 }
 
 /// A protocol that runs no handshake, marked `@unverified` with the set core
@@ -1093,7 +1094,7 @@ fn handshake_none() -> Fixture {
     Fixture::one(
         "handshake_none",
         "conformance",
-        vec![FrozenUnit::Protocol {
+        vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Talks to a peer with no handshake".to_string(),
             parameters: vec![
                 FrozenUnit::Property {
@@ -1112,7 +1113,7 @@ fn handshake_none() -> Fixture {
             name: "Gateway".to_string(),
             functions: vec![function("ping", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
             span: (0, 0),
-        }],
+        })],
     )
 }
 
@@ -1121,7 +1122,7 @@ fn handshake_none() -> Fixture {
 /// function that returns a string and throws, with a call
 /// timeout, and one that returns an array.
 fn lockstep() -> Fixture {
-    let send_message = FrozenUnit::Function {
+    let send_message = FrozenUnit::Function(unit_items::Function {
         docstring: String::new(),
         parameters: vec![FrozenUnit::Property { name: "timeout_ms".to_string(), value: ConfigValue::Integer(1000) }],
         name: "send_message".to_string(),
@@ -1134,14 +1135,14 @@ fn lockstep() -> Fixture {
         _return: Some(type_of("string")),
         throws: vec![0],
         span: (0, 0),
-    };
+    });
     Fixture::one(
         "lockstep",
         "conformance",
         vec![
             structure("Message", vec![field("body", "string", false)]),
             error(0, "RecipientNotFound"),
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "Lockstep".to_string(),
                 parameters: vec![FrozenUnit::Property {
                     name: "framing".to_string(),
@@ -1150,7 +1151,7 @@ fn lockstep() -> Fixture {
                 name: "Mail".to_string(),
                 functions: vec![send_message, function("fetch_inbox", vec![], Some("Message[]"), vec![])],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -1177,7 +1178,7 @@ fn connections_jsonrpc() -> Fixture {
     let mut fixture = Fixture { name: "connections_jsonrpc", ..connections() };
     for (_, units) in &mut fixture.schemas {
         for unit in units {
-            if let FrozenUnit::Protocol { name, parameters, .. } = unit {
+            if let FrozenUnit::Protocol(unit_items::Protocol { name, parameters, .. }) = unit {
                 let framing = if name == "Chat" { jsonrpc.clone() } else { qualified.clone() };
                 for p in parameters.iter_mut() {
                     if matches!(p, FrozenUnit::Property { name, .. } if name == "framing") {
@@ -1199,14 +1200,14 @@ fn connections() -> Fixture {
         "connections",
         "conformance",
         vec![
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "What the server provides".to_string(),
                 parameters: vec![datagram2()],
                 name: "Chat".to_string(),
                 functions: vec![function("send", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
                 span: (0, 0),
-            },
-            FrozenUnit::Protocol {
+            }),
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "What the client provides".to_string(),
                 parameters: vec![
                     FrozenUnit::Property {
@@ -1221,7 +1222,7 @@ fn connections() -> Fixture {
                     function("ping", vec![], None, vec![]),
                 ],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }
@@ -1240,14 +1241,14 @@ fn connections_default() -> Fixture {
         "connections_default",
         "conformance",
         vec![
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "What the server provides".to_string(),
                 parameters: defaults(),
                 name: "Chat".to_string(),
                 functions: vec![function("send", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
                 span: (0, 0),
-            },
-            FrozenUnit::Protocol {
+            }),
+            FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "What the client provides".to_string(),
                 parameters: [
                     vec![FrozenUnit::Property {
@@ -1263,7 +1264,7 @@ fn connections_default() -> Fixture {
                     function("ping", vec![], None, vec![]),
                 ],
                 span: (0, 0),
-            },
+            }),
         ],
     )
 }

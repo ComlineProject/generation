@@ -22,6 +22,7 @@ use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
 use comline_core::encodings::{official, EncodingKind};
 use comline_core::schema::idl::annotations::{HandshakeValue, FORMAT_JSON};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 use eyre::{bail, eyre, Result};
 use serde::{Deserialize, Serialize};
 
@@ -180,7 +181,7 @@ pub fn addressing(
     let names: Vec<&str> = functions
         .iter()
         .filter_map(|f| match f {
-            FrozenUnit::Function { name, .. } => Some(name.as_str()),
+            FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.as_str()),
             _ => None,
         })
         .collect();
@@ -235,7 +236,7 @@ pub fn addressing_in(
     if connections::reached(req.packages(), namespace, name) {
         return addressing(req, namespace, name, parameters, functions);
     }
-    let functions = functions.iter().filter(|f| matches!(f, FrozenUnit::Function { .. })).count();
+    let functions = functions.iter().filter(|f| matches!(f, FrozenUnit::Function(_))).count();
     let by_id = calls_by_id(&req.encodings, &connections::framing_name(parameters));
     positional(&req.schemas, namespace, name, functions, by_id)
 }
@@ -462,7 +463,7 @@ pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(V
             .ok_or_else(|| missing(Some(facts), req.packages(), namespace, name, parameters))?;
         let addressing = addressing_in(req, namespace, name, parameters, functions)?;
         let names = functions.iter().filter_map(|f| match f {
-            FrozenUnit::Function { name, .. } => Some(name.clone()),
+            FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.clone()),
             _ => None,
         });
         let line = version(&p.line).map(|(r, _)| r).ok_or_else(|| eyre!("line `{}` isn't a release", p.line))?;
@@ -693,7 +694,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
             .ok_or_else(|| missing(Some(facts), req.packages(), namespace, name, parameters))?;
         let addressing = addressing_in(req, namespace, name, parameters, functions)?;
         let names = functions.iter().filter_map(|f| match f {
-            FrozenUnit::Function { name, .. } => Some(name.clone()),
+            FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.clone()),
             _ => None,
         });
         let release = version(&p.line).map(|(r, _)| r).ok_or_else(|| eyre!("line `{}` isn't a release", p.line))?;
@@ -771,11 +772,11 @@ mod tests {
             name: name.into(),
             value: ConfigValue::Str(value.into()),
         };
-        FrozenUnit::Protocol {
+        FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters: vec![property("framing", FRAMING_DATAGRAM3), property("handshake", HANDSHAKE_COMLINE2)],
             name: name.into(),
-            functions: vec![FrozenUnit::Function {
+            functions: vec![FrozenUnit::Function(unit_items::Function {
                 docstring: String::new(),
                 name: "ping".into(),
                 arguments: vec![],
@@ -783,9 +784,9 @@ mod tests {
                 throws: vec![],
                 parameters: vec![],
                 span: (0, 0),
-            }],
+            })],
             span: (0, 0),
-        }
+        })
     }
 
     /// A package `own` protocols in `api`, with a dependency `localdeps`

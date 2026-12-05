@@ -22,6 +22,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 
 /// Where a name a schema uses actually comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +74,7 @@ impl SymbolTable {
 
         let mut bound = HashMap::new();
         for unit in units {
-            let FrozenUnit::Import(path, alias, _) = unit else {
+            let FrozenUnit::Import(unit_items::Import { path, alias, .. }) = unit else {
                 continue;
             };
             // The glob marker (`ns::*`) binds no name by itself. Core emits it
@@ -180,7 +181,7 @@ pub fn error_names(units: &[FrozenUnit]) -> HashMap<u16, String> {
     units
         .iter()
         .filter_map(|u| match u {
-            FrozenUnit::Error { ordinal, name, .. } => Some((*ordinal, name.clone())),
+            FrozenUnit::Error(unit_items::Error { ordinal, name, .. }) => Some((*ordinal, name.clone())),
             _ => None,
         })
         .collect()
@@ -191,7 +192,7 @@ mod tests {
     use super::*;
 
     fn import(path: &str, alias: Option<&str>) -> FrozenUnit {
-        FrozenUnit::Import(path.to_string(), alias.map(str::to_string), (0, 0))
+        FrozenUnit::Import(unit_items::Import { path: path.to_string(), alias: alias.map(str::to_string), span: (0, 0) })
     }
 
     fn schema(namespace: &str) -> (String, Vec<FrozenUnit>) {
@@ -314,7 +315,7 @@ mod tests {
 
     #[test]
     fn error_names_maps_ordinals_for_this_schema() {
-        let units = vec![FrozenUnit::Error {
+        let units = vec![FrozenUnit::Error(unit_items::Error {
             docstring: None,
             parameters: vec![],
             ordinal: 7,
@@ -325,7 +326,7 @@ mod tests {
             span: Some((0, 0)),
             message_span: None,
             uninterpolated: vec![],
-        }];
+        })];
         assert_eq!(
             error_names(&units).get(&7).map(String::as_str),
             Some("NotFound")
@@ -337,7 +338,7 @@ mod tests {
         // Core gives a `throws` naming another schema's error a slot here,
         // with `imported_from` set. The name is findable; that it is a
         // re-export is information no generator acts on yet.
-        let units = vec![FrozenUnit::Error {
+        let units = vec![FrozenUnit::Error(unit_items::Error {
             docstring: None,
             parameters: vec![],
             ordinal: 3,
@@ -348,7 +349,7 @@ mod tests {
             span: None,
             message_span: None,
             uninterpolated: vec![],
-        }];
+        })];
         assert_eq!(
             error_names(&units).get(&3).map(String::as_str),
             Some("Upstream")

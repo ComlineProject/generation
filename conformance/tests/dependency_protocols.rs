@@ -15,6 +15,7 @@ use comline_codegen::validation::ValidateOnDecode;
 use comline_codegen::{connections, facts, GenerateRequest, PackageMeta, TargetLanguage};
 use comline_conformance::{dependency_and_own_protocols, dependency_protocol, Fixture};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 
 /// The request `comline generation` would send for `fx`: with the facts of
 /// the package's own schemas when they're needed.
@@ -75,7 +76,7 @@ fn a_dependencys_protocol_is_not_addressed_beside_the_packages_own() {
     let mut addressed = BTreeMap::new();
     for (namespace, units) in &req.schemas {
         for unit in units {
-            let FrozenUnit::Protocol { name, parameters, functions, .. } = unit else { continue };
+            let FrozenUnit::Protocol(unit_items::Protocol { name, parameters, functions, .. }) = unit else { continue };
             let at = facts::addressing_in(&req, namespace, name, parameters, functions).unwrap();
             addressed.insert(name.as_str(), (at.protocol, at.checks.is_some()));
         }

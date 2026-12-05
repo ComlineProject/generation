@@ -50,6 +50,7 @@ use comline_core::schema::idl::annotations::{
     FramingValue, HandshakeValue, MethodNames, IMPLICIT_FRAMING,
 };
 use comline_core::schema::ir::frozen::schema_ir_hash;
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::ir::frozen::unit::{ConfigValue, FrozenUnit};
 use eyre::{bail, Result};
 
@@ -395,7 +396,7 @@ pub fn name_clashes_among(
             }
             let protocol = format!("{namespace}::{name}");
             for function in functions.iter().filter_map(|f| match f {
-                FrozenUnit::Function { name, .. } => Some(name.as_str()),
+                FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.as_str()),
                 _ => None,
             }) {
                 match seen.iter().find(|(f, _)| *f == function) {
@@ -573,12 +574,12 @@ pub(crate) fn protocols(
 ) -> impl Iterator<Item = (&str, &str, &[FrozenUnit], &[FrozenUnit])> {
     schemas.iter().flat_map(|(ns, units)| {
         units.iter().filter_map(move |u| match u {
-            FrozenUnit::Protocol {
+            FrozenUnit::Protocol(unit_items::Protocol {
                 name,
                 parameters,
                 functions,
                 ..
-            } => Some((
+            }) => Some((
                 ns.as_str(),
                 name.as_str(),
                 parameters.as_slice(),
@@ -600,7 +601,7 @@ pub fn protocol_number(
         .iter()
         .flat_map(|(ns, units)| {
             units.iter().filter_map(move |u| match u {
-                FrozenUnit::Protocol { name, .. } => Some((ns.as_str(), name.as_str())),
+                FrozenUnit::Protocol(unit_items::Protocol { name, .. }) => Some((ns.as_str(), name.as_str())),
                 _ => None,
             })
         })
@@ -634,13 +635,13 @@ mod tests {
     use super::*;
 
     fn protocol(name: &str, parameters: Vec<FrozenUnit>) -> FrozenUnit {
-        FrozenUnit::Protocol {
+        FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters,
             name: name.to_string(),
             functions: vec![],
             span: (0, 0),
-        }
+        })
     }
 
     fn property(name: &str, value: ConfigValue) -> FrozenUnit {
@@ -688,19 +689,19 @@ mod tests {
     }
 
     fn with_functions(name: &str, parameters: Vec<FrozenUnit>, functions: &[&str]) -> FrozenUnit {
-        let FrozenUnit::Protocol {
+        let FrozenUnit::Protocol(unit_items::Protocol {
             docstring, span, ..
-        } = protocol(name, vec![])
+        }) = protocol(name, vec![])
         else {
             unreachable!()
         };
-        FrozenUnit::Protocol {
+        FrozenUnit::Protocol(unit_items::Protocol {
             docstring,
             parameters,
             name: name.to_string(),
             functions: functions
                 .iter()
-                .map(|f| FrozenUnit::Function {
+                .map(|f| FrozenUnit::Function(unit_items::Function {
                     docstring: String::new(),
                     name: f.to_string(),
                     arguments: vec![],
@@ -708,10 +709,10 @@ mod tests {
                     throws: vec![],
                     parameters: vec![],
                     span: (0, 0),
-                })
+                }))
                 .collect(),
             span,
-        }
+        })
     }
 
     #[test]

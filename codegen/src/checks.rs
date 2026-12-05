@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use comline_core::diagnostics::{Diagnostic, DiagnosticCode};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 
 use crate::connections;
 use crate::features::{self, State};
@@ -354,13 +355,13 @@ mod tests {
     }
 
     fn protocol(name: &str, parameters: Vec<FrozenUnit>, functions: &[&str]) -> FrozenUnit {
-        FrozenUnit::Protocol {
+        FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters,
             name: name.to_string(),
             functions: functions
                 .iter()
-                .map(|f| FrozenUnit::Function {
+                .map(|f| FrozenUnit::Function(unit_items::Function {
                     docstring: String::new(),
                     name: f.to_string(),
                     arguments: vec![],
@@ -368,10 +369,10 @@ mod tests {
                     throws: vec![],
                     parameters: vec![],
                     span: (0, 0),
-                })
+                }))
                 .collect(),
             span: (0, 0),
-        }
+        })
     }
 
     fn request(schemas: Vec<(String, Vec<FrozenUnit>)>) -> GenerateRequest {
