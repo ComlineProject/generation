@@ -23,6 +23,7 @@ use comline_core::schema::idl::annotations::{
     DEFAULT_FORMAT, FORMAT_JSON, FORMAT_MSGPACK, FORMAT_PACKED, FRAMING_JSONRPC, HANDSHAKE_NONE,
 };
 use comline_core::schema::ir::frozen::types::{PrimitiveType, TypeRef};
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::ir::frozen::unit::{ConfigValue, FrozenUnit};
 use eyre::{eyre, Result};
 
@@ -473,20 +474,20 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
 
         for unit in units {
             match unit {
-                FrozenUnit::Import(path, _, span) => {
+                FrozenUnit::Import(unit_items::Import { path, span, .. }) => {
                     push(
                         Feature::Imports,
                         Owner::schema(format!("use {path}")),
                         Some(*span),
                     );
                 }
-                FrozenUnit::Struct {
+                FrozenUnit::Struct(unit_items::Struct {
                     name,
                     fields,
                     parameters,
                     span,
                     ..
-                } => {
+                }) => {
                     let owner = Owner::declared("struct", name);
                     push(Feature::Structs, owner.clone(), Some(*span));
                     if has_property(parameters, "max_depth") {
@@ -494,40 +495,40 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
                     }
                     fields_of(&owner, fields, &mut push, &mut validators);
                 }
-                FrozenUnit::Error {
+                FrozenUnit::Error(unit_items::Error {
                     name, fields, span, ..
-                } => {
+                }) => {
                     let owner = Owner::declared("error", name);
                     push(Feature::Errors, owner.clone(), *span);
                     fields_of(&owner, fields, &mut push, &mut validators);
                 }
-                FrozenUnit::Enum { name, span, .. } => {
+                FrozenUnit::Enum(unit_items::Enum { name, span, .. }) => {
                     push(Feature::Enums, Owner::declared("enum", name), Some(*span));
                 }
-                FrozenUnit::TypeAlias {
+                FrozenUnit::TypeAlias(unit_items::TypeAlias {
                     name,
                     target,
                     parameters,
                     span,
                     ..
-                } => {
+                }) => {
                     let owner = Owner::declared("type alias", name);
                     push(Feature::TypeAliases, owner.clone(), Some(*span));
                     types_of(&owner, target, false, Some(*span), &mut push);
                     validators |= validator_refs(&owner, parameters, &mut push);
                 }
-                FrozenUnit::Constant { name, ty, span, .. } => {
+                FrozenUnit::Constant(unit_items::Constant { name, ty, span, .. }) => {
                     let owner = Owner::declared("const", name);
                     push(Feature::Constants, owner.clone(), Some(*span));
                     types_of(&owner, ty, false, Some(*span), &mut push);
                 }
-                FrozenUnit::Protocol {
+                FrozenUnit::Protocol(unit_items::Protocol {
                     name,
                     functions,
                     parameters,
                     span,
                     ..
-                } => {
+                }) => {
                     let owner = Owner::declared("protocol", name);
                     push(Feature::Protocols, owner.clone(), Some(*span));
                     // Core has already applied the package's `wire.framing`.
@@ -553,14 +554,14 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
                         connections = true;
                     }
                     for function in functions {
-                        let FrozenUnit::Function {
+                        let FrozenUnit::Function(unit_items::Function {
                             name: f,
                             arguments,
                             _return,
                             throws,
                             span,
                             ..
-                        } = function
+                        }) = function
                         else {
                             continue;
                         };
@@ -639,14 +640,14 @@ fn fields_of(
     validators: &mut bool,
 ) {
     for field in fields {
-        let FrozenUnit::Field {
+        let FrozenUnit::Field(unit_items::Field {
             name,
             ty,
             optional,
             parameters,
             span,
             ..
-        } = field
+        }) = field
         else {
             continue;
         };
@@ -719,7 +720,7 @@ fn validator_refs(
 ) -> bool {
     let mut any = false;
     for parameter in parameters {
-        if let FrozenUnit::ValidatorRef { name, span, .. } = parameter {
+        if let FrozenUnit::ValidatorRef(unit_items::ValidatorRef { name, span, .. }) = parameter {
             push(
                 Feature::Validators,
                 owner.note(&format!("validator '{name}'")),
@@ -848,7 +849,7 @@ pub fn strip(
     let without_refs = |parameters: &[FrozenUnit]| -> Vec<FrozenUnit> {
         parameters
             .iter()
-            .filter(|p| !matches!(p, FrozenUnit::ValidatorRef { .. }))
+            .filter(|p| !matches!(p, FrozenUnit::ValidatorRef(_)))
             .cloned()
             .collect()
     };
@@ -862,15 +863,15 @@ pub fn strip(
                         .map(|unit| {
                             let mut unit = unit.clone();
                             match &mut unit {
-                                FrozenUnit::Struct { fields, .. }
-                                | FrozenUnit::Error { fields, .. } => {
+                                FrozenUnit::Struct(unit_items::Struct { fields, .. })
+                                | FrozenUnit::Error(unit_items::Error { fields, .. }) => {
                                     for field in fields {
-                                        if let FrozenUnit::Field { parameters, .. } = field {
+                                        if let FrozenUnit::Field(unit_items::Field { parameters, .. }) = field {
                                             *parameters = without_refs(parameters);
                                         }
                                     }
                                 }
-                                FrozenUnit::TypeAlias { parameters, .. } => {
+                                FrozenUnit::TypeAlias(unit_items::TypeAlias { parameters, .. }) => {
                                     *parameters = without_refs(parameters)
                                 }
                                 _ => {}
@@ -929,33 +930,33 @@ fn without_bounds(unit: &FrozenUnit) -> FrozenUnit {
     };
     let fields = |fields: &mut Vec<FrozenUnit>| {
         for field in fields {
-            if let FrozenUnit::Field { ty, .. } = field {
+            if let FrozenUnit::Field(unit_items::Field { ty, .. }) = field {
                 *ty = ty.without_bounds();
             }
         }
     };
     match &mut unit {
-        FrozenUnit::Struct {
+        FrozenUnit::Struct(unit_items::Struct {
             fields: f,
             parameters,
             ..
-        } => {
+        }) => {
             fields(f);
             no_depth(parameters);
         }
-        FrozenUnit::Error { fields: f, .. } => fields(f),
-        FrozenUnit::TypeAlias {
+        FrozenUnit::Error(unit_items::Error { fields: f, .. }) => fields(f),
+        FrozenUnit::TypeAlias(unit_items::TypeAlias {
             target, parameters, ..
-        } => {
+        }) => {
             *target = target.without_bounds();
             no_depth(parameters);
         }
-        FrozenUnit::Constant { ty, .. } => *ty = ty.without_bounds(),
-        FrozenUnit::Protocol { functions, .. } => {
+        FrozenUnit::Constant(unit_items::Constant { ty, .. }) => *ty = ty.without_bounds(),
+        FrozenUnit::Protocol(unit_items::Protocol { functions, .. }) => {
             for function in functions {
-                if let FrozenUnit::Function {
+                if let FrozenUnit::Function(unit_items::Function {
                     arguments, _return, ..
-                } = function
+                }) = function
                 {
                     for argument in arguments {
                         argument.ty = argument.ty.without_bounds();
@@ -1096,7 +1097,7 @@ mod tests {
     use comline_core::schema::ir::frozen::types::PrimitiveType;
 
     fn field(name: &str, ty: TypeRef, optional: bool) -> FrozenUnit {
-        FrozenUnit::Field {
+        FrozenUnit::Field(unit_items::Field {
             docstring: None,
             parameters: vec![],
             optional,
@@ -1104,7 +1105,7 @@ mod tests {
             ty,
             default: None,
             span: (10, 20),
-        }
+        })
     }
 
     fn array(element: TypeRef, length: Option<u64>) -> TypeRef {
@@ -1125,7 +1126,7 @@ mod tests {
         };
         let schemas = vec![(
             "api".to_string(),
-            vec![FrozenUnit::Struct {
+            vec![FrozenUnit::Struct(unit_items::Struct {
                 docstring: None,
                 parameters: vec![FrozenUnit::Property {
                     name: "max_depth".into(),
@@ -1140,7 +1141,7 @@ mod tests {
                     field("plain", TypeRef::Primitive(PrimitiveType::String), false),
                 ],
                 span: (0, 100),
-            }],
+            })],
         )];
         let uses = used(&schemas, &Options::default());
         assert_eq!(
@@ -1167,26 +1168,26 @@ mod tests {
         use comline_core::schema::ir::frozen::unit::FrozenArgument;
 
         let u8_ = TypeRef::Primitive(PrimitiveType::U8);
-        let validated = FrozenUnit::Field {
+        let validated = FrozenUnit::Field(unit_items::Field {
             docstring: None,
-            parameters: vec![FrozenUnit::ValidatorRef {
+            parameters: vec![FrozenUnit::ValidatorRef(unit_items::ValidatorRef {
                 name: "len".into(),
                 args: vec![],
                 span: (1, 2),
                 arg_spans: vec![],
-            }],
+            })],
             optional: false,
             name: "v".into(),
             ty: TypeRef::Primitive(PrimitiveType::U8),
             default: None,
             span: (10, 20),
-        };
+        });
         let schemas = vec![
             (
                 "app".to_string(),
                 vec![
-                    FrozenUnit::Import("other".into(), None, (1, 2)),
-                    FrozenUnit::Struct {
+                    FrozenUnit::Import(unit_items::Import { path: "other".into(), alias: None, span: (1, 2) }),
+                    FrozenUnit::Struct(unit_items::Struct {
                         docstring: None,
                         parameters: vec![FrozenUnit::Property {
                             name: "max_depth".into(),
@@ -1195,19 +1196,19 @@ mod tests {
                         name: "S".into(),
                         fields: vec![field("tags", array(u8_.clone(), None), false), validated],
                         span: (0, 100),
-                    },
-                    FrozenUnit::TypeAlias {
+                    }),
+                    FrozenUnit::TypeAlias(unit_items::TypeAlias {
                         docstring: None,
                         parameters: vec![],
                         name: "B".into(),
                         target: array(u8_.clone(), None),
                         span: (0, 10),
-                    },
-                    FrozenUnit::Protocol {
+                    }),
+                    FrozenUnit::Protocol(unit_items::Protocol {
                         docstring: String::new(),
                         parameters: vec![],
                         name: "Chat".into(),
-                        functions: vec![FrozenUnit::Function {
+                        functions: vec![FrozenUnit::Function(unit_items::Function {
                             docstring: String::new(),
                             name: "send".into(),
                             arguments: vec![FrozenArgument {
@@ -1220,9 +1221,9 @@ mod tests {
                             throws: vec![],
                             parameters: vec![],
                             span: (5, 6),
-                        }],
+                        })],
                         span: (0, 100),
-                    },
+                    }),
                 ],
             ),
             ("a/b".to_string(), vec![]),
@@ -1294,7 +1295,7 @@ mod tests {
         let u8_ = TypeRef::Primitive(PrimitiveType::U8);
         let schemas = vec![(
             "api".to_string(),
-            vec![FrozenUnit::Struct {
+            vec![FrozenUnit::Struct(unit_items::Struct {
                 docstring: None,
                 parameters: vec![],
                 name: "S".into(),
@@ -1308,7 +1309,7 @@ mod tests {
                     ),
                 ],
                 span: (0, 100),
-            }],
+            })],
         )];
         let uses = used(&schemas, &Options::default());
         assert_eq!(
@@ -1349,13 +1350,13 @@ mod tests {
 
     #[test]
     fn async_is_only_a_use_with_a_protocol_on_a_connection() {
-        let protocol = |name: &str, parameters: Vec<FrozenUnit>| FrozenUnit::Protocol {
+        let protocol = |name: &str, parameters: Vec<FrozenUnit>| FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters,
             name: name.into(),
             functions: vec![],
             span: (0, 1),
-        };
+        });
         let asynchronous = Options {
             async_api: true,
             ..Options::default()
@@ -1386,13 +1387,13 @@ mod tests {
 
     #[test]
     fn the_format_is_a_use_where_a_protocol_encodes_with_it() {
-        let protocol = |parameters: Vec<FrozenUnit>| FrozenUnit::Protocol {
+        let protocol = |parameters: Vec<FrozenUnit>| FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters,
             name: "P".into(),
             functions: vec![],
             span: (0, 1),
-        };
+        });
         let msgpack = Options {
             wire_format: Some("msgpack@1".into()),
             ..Options::default()
@@ -1416,18 +1417,18 @@ mod tests {
 
     /// `@validators = [V()]` on `type Name = string`.
     fn checked_alias() -> Vec<FrozenUnit> {
-        vec![FrozenUnit::TypeAlias {
+        vec![FrozenUnit::TypeAlias(unit_items::TypeAlias {
             docstring: None,
-            parameters: vec![FrozenUnit::ValidatorRef {
+            parameters: vec![FrozenUnit::ValidatorRef(unit_items::ValidatorRef {
                 name: "V".into(),
                 args: vec![],
                 span: (3, 4),
                 arg_spans: vec![],
-            }],
+            })],
             name: "Name".into(),
             target: TypeRef::Primitive(PrimitiveType::String),
             span: (0, 9),
-        }]
+        })]
     }
 
     #[test]

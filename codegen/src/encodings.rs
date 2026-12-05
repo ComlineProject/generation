@@ -26,6 +26,7 @@ use crate::protocol::{EncodingMapping, GenerateRequest};
 // External Uses
 use comline_core::encodings::{official, EncodingKind};
 use comline_core::package::config::ir::frozen::FrozenUnit as ConfigUnit;
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::idl::annotations::{FORMAT_JSON, HANDSHAKE_NONE};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use eyre::{bail, Result};
@@ -277,7 +278,7 @@ mod tests {
     }
 
     fn protocol(framing: &str) -> FrozenUnit {
-        FrozenUnit::Protocol {
+        FrozenUnit::Protocol(unit_items::Protocol {
             docstring: String::new(),
             parameters: vec![FrozenUnit::Property {
                 name: "framing".into(),
@@ -286,7 +287,7 @@ mod tests {
             name: "P".into(),
             functions: vec![],
             span: (0, 0),
-        }
+        })
     }
 
     #[test]

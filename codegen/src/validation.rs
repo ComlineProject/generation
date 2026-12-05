@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use comline_core::schema::ir::frozen::types::{Literal, PrimitiveType, TypeRef};
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::ir::frozen::unit::{ConfigValue, FrozenUnit};
 use eyre::{eyre, Result};
 
@@ -164,7 +165,7 @@ impl<'a> Validation<'a> {
         }
         match ty {
             TypeRef::Named(name) => match self.resolve(ns, name) {
-                Some((alias_ns, FrozenUnit::TypeAlias { target, .. })) => {
+                Some((alias_ns, FrozenUnit::TypeAlias(unit_items::TypeAlias { target, .. }))) => {
                     let expanded = self.expand_at(alias_ns, target, depth + 1);
                     if crate::bounds::has_bounds(&expanded) {
                         expanded
@@ -199,7 +200,7 @@ impl<'a> Validation<'a> {
         let Some((decl_ns, unit)) = self.resolve(ns, name) else {
             return false;
         };
-        let (FrozenUnit::Struct { name, fields, .. } | FrozenUnit::Error { name, fields, .. }) =
+        let (FrozenUnit::Struct(unit_items::Struct { name, fields, .. }) | FrozenUnit::Error(unit_items::Error { name, fields, .. })) =
             unit
         else {
             return false;
@@ -210,7 +211,7 @@ impl<'a> Validation<'a> {
         }
         self.needs.borrow_mut().insert(key.clone(), false);
         let needs = fields.iter().any(|field| match field {
-            FrozenUnit::Field { ty, parameters, .. } => self
+            FrozenUnit::Field(unit_items::Field { ty, parameters, .. }) => self
                 .plan(decl_ns, ty, parameters, name)
                 // An unresolvable check is reported where the type is
                 // generated; it still means there's something to run.
@@ -235,9 +236,9 @@ impl<'a> Validation<'a> {
         while let TypeRef::Named(name) = cur {
             let Some((
                 alias_ns,
-                FrozenUnit::TypeAlias {
+                FrozenUnit::TypeAlias(unit_items::TypeAlias {
                     parameters, target, ..
-                },
+                }),
             )) = self.resolve(cur_ns, name)
             else {
                 break;
@@ -278,17 +279,17 @@ impl<'a> Validation<'a> {
     fn checks(&self, ns: &str, parameters: &'a [FrozenUnit], at: &str) -> Result<Vec<Check<'a>>> {
         let mut checks = Vec::new();
         for parameter in parameters {
-            let FrozenUnit::ValidatorRef { name, args, .. } = parameter else {
+            let FrozenUnit::ValidatorRef(unit_items::ValidatorRef { name, args, .. }) = parameter else {
                 continue;
             };
             let Some((
                 validator_ns,
-                FrozenUnit::Validator {
+                FrozenUnit::Validator(unit_items::Validator {
                     name: declared,
                     properties,
                     expression_block,
                     ..
-                },
+                }),
             )) = self.resolve(ns, name)
             else {
                 return Err(eyre!(
@@ -302,11 +303,11 @@ impl<'a> Validation<'a> {
 
             let mut params = Vec::new();
             for property in properties {
-                let FrozenUnit::Field {
+                let FrozenUnit::Field(unit_items::Field {
                     name: prop,
                     default,
                     ..
-                } = property
+                }) = property
                 else {
                     continue;
                 };
@@ -384,9 +385,9 @@ impl<'a> Validation<'a> {
         match self.resolve(ns, reference) {
             Some((
                 const_ns,
-                FrozenUnit::Constant {
+                FrozenUnit::Constant(unit_items::Constant {
                     value: Some(value), ..
-                },
+                }),
             )) => self.literal(const_ns, value, depth + 1),
             _ => Err(eyre!(
                 "`{reference}` isn't a constant in any schema being generated"
@@ -410,17 +411,17 @@ impl<'a> Validation<'a> {
     fn declared_in(&self, ns: &str, name: &str) -> Option<(&'a str, &'a FrozenUnit)> {
         let (ns, units) = self.schemas.iter().find(|(n, _)| n == ns)?;
         let unit = units.iter().find(|unit| match unit {
-            FrozenUnit::Struct { name: n, .. }
-            | FrozenUnit::TypeAlias { name: n, .. }
-            | FrozenUnit::Validator { name: n, .. }
-            | FrozenUnit::Constant { name: n, .. } => n == name,
+            FrozenUnit::Struct(unit_items::Struct { name: n, .. })
+            | FrozenUnit::TypeAlias(unit_items::TypeAlias { name: n, .. })
+            | FrozenUnit::Validator(unit_items::Validator { name: n, .. })
+            | FrozenUnit::Constant(unit_items::Constant { name: n, .. }) => n == name,
             // A re-export slot names another schema's error; it isn't the
             // declaration.
-            FrozenUnit::Error {
+            FrozenUnit::Error(unit_items::Error {
                 name: n,
                 imported_from: None,
                 ..
-            } => n == name,
+            }) => n == name,
             _ => false,
         })?;
         Some((ns.as_str(), unit))
@@ -455,14 +456,14 @@ mod tests {
         units
             .iter()
             .find_map(|u| match u {
-                FrozenUnit::Struct { name, fields, .. } if name == strukt => {
+                FrozenUnit::Struct(unit_items::Struct { name, fields, .. }) if name == strukt => {
                     fields.iter().find_map(|f| match f {
-                        FrozenUnit::Field {
+                        FrozenUnit::Field(unit_items::Field {
                             name,
                             ty,
                             parameters,
                             ..
-                        } if name == field => Some((ty, parameters.as_slice())),
+                        }) if name == field => Some((ty, parameters.as_slice())),
                         _ => None,
                     })
                 }
@@ -599,11 +600,11 @@ mod tests {
         let model = Validation::new(&schemas);
         let value = |name: &str| {
             let value = schemas[1].1.iter().find_map(|u| match u {
-                FrozenUnit::Constant {
+                FrozenUnit::Constant(unit_items::Constant {
                     name: n,
                     value: Some(value),
                     ..
-                } if n == name => Some(value),
+                }) if n == name => Some(value),
                 _ => None,
             });
             model.value("app", value.expect("the constant"))

@@ -39,6 +39,7 @@ use std::process::ExitCode;
 use comline_core::package::build::cas::object_store::CURRENT_IR_FORMAT_VERSION;
 use comline_core::package::build::cas::storage::{from_cbor, to_cbor};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
+use comline_core::schema::ir::frozen::unit_items;
 use eyre::{eyre, Result};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -748,7 +749,7 @@ mod tests {
     fn units() -> Vec<FrozenUnit> {
         vec![
             FrozenUnit::Namespace("demo".into()),
-            FrozenUnit::Import("std::Str".into(), Some("S".into()), (3, 9)),
+            FrozenUnit::Import(unit_items::Import { path: "std::Str".into(), alias: Some("S".into()), span: (3, 9) }),
             FrozenUnit::Property {
                 name: "framing".into(),
                 value: ConfigValue::Str("datagram@2".into()),

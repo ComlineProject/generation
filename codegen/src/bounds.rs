@@ -8,6 +8,7 @@
 //! inlines every alias that carries one, so each use site sees its bounds.
 
 use comline_core::schema::ir::frozen::types::{PrimitiveType, TypeRef};
+use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::ir::frozen::unit::{ConfigValue, FrozenUnit};
 
 /// Whether `ty` carries a bound anywhere in it: a string's maximum or exact
@@ -76,13 +77,13 @@ mod tests {
     }
 
     fn alias(name: &str, target: TypeRef) -> FrozenUnit {
-        FrozenUnit::TypeAlias {
+        FrozenUnit::TypeAlias(unit_items::TypeAlias {
             docstring: None,
             parameters: vec![],
             name: name.into(),
             target,
             span: (0, 0),
-        }
+        })
     }
 
     #[test]
