@@ -393,6 +393,18 @@ pub struct EncodingMapping {
     /// How a framing's frames say what they call (`by_name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<String>,
+    /// Whether it's a format, a framing or a handshake, as its declaration
+    /// says. `None` for a consumer's override of something nothing declares,
+    /// and from a sender that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<comline_core::encodings::EncodingKind>,
+    /// Every fact its profile states, by name (`calls = by_name`,
+    /// `protocol = named`), as its declaration froze them: what a generator
+    /// asks of any encoding, official or not ([`crate::encodings::fact`]).
+    /// Empty from a sender that predates it, which still sends `grammar` and
+    /// `calls`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
 }
 
 /// What a generator answers.

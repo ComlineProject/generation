@@ -82,11 +82,8 @@ pub struct EncodingFacts {
 /// Whether the framing `name` addresses calls by wire numbers
 /// (`calls = by_id`): `datagram@3`, or a declared framing stating it.
 pub fn calls_by_id(encodings: &BTreeMap<String, EncodingMapping>, name: &str) -> bool {
-    let calls = match official::profile(EncodingKind::Framing, name) {
-        Some(profile) => profile.stated("calls"),
-        None => encodings.get(name).and_then(|mapping| mapping.calls.clone()),
-    };
-    calls.as_deref() == Some("by_id")
+    crate::encodings::fact(encodings, EncodingKind::Framing, name, crate::encodings::CALLS).as_deref()
+        == Some("by_id")
 }
 
 /// Whether a protocol with these parameters needs facts: its framing calls
@@ -302,7 +299,7 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
             problems.push(e.to_string());
             continue;
         }
-        let on = connections::on_connection_among(&req.schemas, req.packages(), parameters);
+        let on = connections::on_connection_among(&req.schemas, req.packages(), &req.encodings, parameters);
         if connections::handshake_name(parameters) == HANDSHAKE_COMLINE2 && !on {
             problems.push(format!(
                 "protocol `{namespace}::{name}` runs `comline@2` off a connection (`{}`), which isn't supported: \
@@ -327,12 +324,12 @@ pub fn comline2_connection(req: &GenerateRequest) -> Result<Option<PackageConnec
     let runs = connections::protocols(&req.schemas).any(|(namespace, name, parameters, _)| {
         connections::reached(req.packages(), namespace, name)
             && connections::handshake_name(parameters) == HANDSHAKE_COMLINE2
-            && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            && connections::on_connection_among(&req.schemas, req.packages(), &req.encodings, parameters)
     });
     if !runs {
         return Ok(None);
     }
-    match connections::package_connection_among(&req.schemas, req.packages()).map_err(|d| d.reason) {
+    match connections::package_connection_among(&req.schemas, req.packages(), &req.encodings).map_err(|d| d.reason) {
         Ok(Some(c)) if c.handshake == HANDSHAKE_COMLINE2 => Ok(Some(c)),
         Ok(_) => Ok(None),
         Err(why) => bail!("`comline@2` runs one handshake per connection, and {why}"),
@@ -371,7 +368,7 @@ pub fn comline2_params(req: &GenerateRequest) -> Comline2Params {
         .find(|(namespace, name, parameters, _)| {
             connections::reached(req.packages(), namespace, name)
                 && connections::handshake_name(parameters) == HANDSHAKE_COMLINE2
-                && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+                && connections::on_connection_among(&req.schemas, req.packages(), &req.encodings, parameters)
         })
         .map(|(_, _, parameters, _)| HandshakeValue::of_protocol(parameters))
         .unwrap_or_else(|| HandshakeValue::named(HANDSHAKE_COMLINE2));
@@ -455,7 +452,7 @@ pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(V
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
         if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            || !connections::on_connection_among(&req.schemas, req.packages(), &req.encodings, parameters)
         {
             continue;
         }
@@ -686,7 +683,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
         if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            || !connections::on_connection_among(&req.schemas, req.packages(), &req.encodings, parameters)
         {
             continue;
         }
@@ -1022,7 +1019,7 @@ mod tests {
     fn the_package_connection_carries_the_packages_protocols_only() {
         let mut req = request(&[]);
         assert_eq!(comline2_connection(&req).unwrap(), None);
-        assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
+        assert_eq!(connections::package_connection_among(&req.schemas, req.packages(), &req.encodings).unwrap(), None);
 
         req = request(&["Chat"]);
         req.facts = Some(facts_of(&["Chat"]));

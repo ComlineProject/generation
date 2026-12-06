@@ -18,11 +18,13 @@
 //!
 //! The rest keep the lockstep `Client` / `Server`.
 //!
-//! The facts are the official framings' (`comline_core::encodings::official`).
-//! A framing of a package's own has none here yet: the IR doesn't carry them.
-//! Its protocols run on a connection only when each is client-provided
-//! itself, and one that is takes no other protocol on its framing along,
-//! since nothing says its frames go both ways without naming the protocol.
+//! The facts are an official framing's profile's, and a package's own
+//! framing's as its declaration froze them, carried on its mapping
+//! ([`crate::encodings::fact`]): the two are judged alike. A framing whose
+//! facts aren't known here (one the request has no declaration of) states
+//! none, so its protocols run on a connection only when each is
+//! client-provided itself, and one that is takes no other protocol on its
+//! framing along.
 //!
 //! JSON-RPC names a call by its method, not by protocol and number: the
 //! function's name (`bare`, the default), or `namespace.Protocol/function`
@@ -139,31 +141,37 @@ pub fn handshake_value(parameters: &[FrozenUnit]) -> HandshakeValue {
 /// runs on a connection: the client provides it, or its framing's frames go
 /// both ways and name the protocol, or they go both ways without naming it
 /// and some protocol on the framing is client-provided (see the module).
+///
+/// Only official framings' facts are known here; see [`on_connection_among`].
 pub fn on_connection(schemas: &[(String, Vec<FrozenUnit>)], parameters: &[FrozenUnit]) -> bool {
-    on_connection_among(schemas, Packages::default(), parameters)
+    on_connection_among(schemas, Packages::default(), &BTreeMap::new(), parameters)
 }
 
 /// [`on_connection`] for a package with these `packages`: a protocol it
 /// doesn't [`reach`](reached) doesn't make the others share a connection by
 /// being client-provided.
+///
+/// A framing's facts are its profile's, or for one of a package's own, what
+/// its mapping in `encodings` carries ([`crate::encodings::fact`]).
 pub fn on_connection_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
+    encodings: &BTreeMap<String, EncodingMapping>,
     parameters: &[FrozenUnit],
 ) -> bool {
     if Provider::of(parameters) != Provider::Server {
         return true;
     }
     let name = framing_name(parameters);
-    // A framing with no official profile states no facts here: it's a
-    // connection only for a protocol the client provides.
-    let Some(profile) = official::profile(EncodingKind::Framing, &name) else {
-        return false;
-    };
-    if profile.both_directions() != Some(true) {
+    let fact = |fact| crate::encodings::fact(encodings, EncodingKind::Framing, &name, fact);
+    // A framing that doesn't state its frames go both ways (one whose facts
+    // aren't known here states nothing) is a connection only for a protocol
+    // the client provides.
+    if fact(crate::encodings::DIRECTIONS).as_deref() != Some("both") {
         return false;
     }
-    profile.names_protocol() == Some(true) || client_provided_on(schemas, packages, &name)
+    fact(crate::encodings::PROTOCOL).as_deref() == Some("named")
+        || client_provided_on(schemas, packages, &name)
 }
 
 /// Whether any protocol the package reaches, in `schemas`, on the framing
@@ -215,26 +223,27 @@ pub enum Lockstep {
     /// connection only once some protocol on it is client-provided, and none
     /// is: every protocol on it is the server's, one call at a time.
     UnnamedServerProvided,
-    /// It's a framing of the package's own, so it states no facts here: a
-    /// protocol on it runs on a connection only when it's client-provided.
+    /// Its facts aren't known here (a framing the request has no
+    /// declaration of): a protocol on it runs on a connection only when it's
+    /// client-provided.
     Unknown,
 }
 
 /// Why the framing `name` (any spelling) keeps its protocols off a connection
 /// unless the client provides them, for a note on one that has none; `None`
 /// for a framing that doesn't (frames both ways, naming the protocol:
-/// `datagram@2`, `datagram@3`), where a protocol is on a connection already.
-pub fn why_lockstep(name: &str) -> Option<Lockstep> {
-    let Some(profile) = official::profile(EncodingKind::Framing, name) else {
-        return Some(Lockstep::Unknown);
-    };
-    match (profile.both_directions(), profile.names_protocol()) {
-        (Some(true), Some(true)) => None,
-        (Some(true), _) => Some(Lockstep::UnnamedServerProvided),
-        (Some(false), _) => Some(Lockstep::OneDirection),
-        // An official framing's profile states `directions`; one that
-        // doesn't is no more known than a custom framing.
-        (None, _) => Some(Lockstep::Unknown),
+/// `datagram@2`, `datagram@3`, or a package's own stating the same), where a
+/// protocol is on a connection already. Its facts are read as
+/// [`on_connection_among`] reads them.
+pub fn why_lockstep(name: &str, encodings: &BTreeMap<String, EncodingMapping>) -> Option<Lockstep> {
+    let fact = |fact| crate::encodings::fact(encodings, EncodingKind::Framing, name, fact);
+    match (fact(crate::encodings::DIRECTIONS).as_deref(), fact(crate::encodings::PROTOCOL).as_deref()) {
+        (Some("both"), Some("named")) => None,
+        (Some("both"), _) => Some(Lockstep::UnnamedServerProvided),
+        (Some("one"), _) => Some(Lockstep::OneDirection),
+        // One that doesn't state `directions` is no better known than one
+        // nothing declares.
+        _ => Some(Lockstep::Unknown),
     }
 }
 
@@ -390,7 +399,7 @@ pub fn name_clashes_among(
             if !bare
                 || !reached(packages, namespace, name)
                 || !provides.contains(&Provider::of(parameters))
-                || !on_connection_among(schemas, packages, parameters)
+                || !on_connection_among(schemas, packages, encodings, parameters)
             {
                 continue;
             }
@@ -470,24 +479,28 @@ pub struct Disagreement {
 
 /// [`package_connection`], with the protocol that breaks it named apart from
 /// the sentence.
+///
+/// Only official framings' facts are known here; see [`package_connection_among`].
 pub fn package_connection_of(
     schemas: &[(String, Vec<FrozenUnit>)],
 ) -> Result<Option<PackageConnection>, Disagreement> {
-    package_connection_among(schemas, Packages::default())
+    package_connection_among(schemas, Packages::default(), &BTreeMap::new())
 }
 
 /// [`package_connection_of`] for a package with these `packages` (the
 /// request's): only the protocols it [`reached`] are on its connection, so a
 /// dependency's, which its own package numbers and the handshake has no
-/// place for, don't share it and can't disagree with it.
+/// place for, don't share it and can't disagree with it. A framing's facts
+/// are read from `encodings` as [`on_connection_among`] reads them.
 pub fn package_connection_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
+    encodings: &BTreeMap<String, EncodingMapping>,
 ) -> Result<Option<PackageConnection>, Disagreement> {
     let on: Vec<_> = protocols(schemas)
         .filter(|(namespace, name, parameters, _)| {
             reached(packages, namespace, name)
-                && on_connection_among(schemas, packages, parameters)
+                && on_connection_among(schemas, packages, encodings, parameters)
         })
         .collect();
     let Some((first_ns, first, first_parameters, _)) = on.first() else {
@@ -1015,7 +1028,7 @@ mod tests {
         let err = package_connection(&schemas).unwrap_err();
         assert!(err.contains("`localdeps/greeting::Foo`"), "{err}");
         // Left out, `Chat` is on its own connection.
-        let connection = package_connection_among(&schemas, Packages::named(&dependencies)).unwrap().unwrap();
+        let connection = package_connection_among(&schemas, Packages::named(&dependencies), &BTreeMap::new()).unwrap().unwrap();
         assert_eq!(connection.framing, "datagram@3");
         let served: Vec<_> = connection.server.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(served, ["Chat"]);
@@ -1031,7 +1044,7 @@ mod tests {
             ),
         ];
         assert!(on_connection(&schemas, &own));
-        assert!(!on_connection_among(&schemas, Packages::named(&dependencies), &own));
+        assert!(!on_connection_among(&schemas, Packages::named(&dependencies), &BTreeMap::new(), &own));
     }
 
     /// A dependency's `jsonrpc` protocol with a function the package's own has
@@ -1155,8 +1168,8 @@ mod tests {
         ));
     }
 
-    /// A framing of a package's own states no facts here, so it behaves as it
-    /// did before they were read: its protocol is on a connection when it's
+    /// A framing whose facts aren't known here (the request has no declaration
+    /// of it) states none: its protocol is on a connection when it's
     /// client-provided, and nothing spreads to another protocol on it.
     #[test]
     fn a_custom_framing_is_on_a_connection_only_for_a_client_provider() {
@@ -1190,21 +1203,71 @@ mod tests {
         assert_eq!(c.framing, lines);
     }
 
+    /// A package's own framing, as its declaration froze its facts.
+    fn declared_framing(directions: &str, protocol: &str) -> BTreeMap<String, EncodingMapping> {
+        let facts = [("calls", "by_name"), ("directions", directions), ("protocol", protocol)];
+        BTreeMap::from([(
+            "com.acme.lines@1".to_string(),
+            EncodingMapping {
+                type_path: "Lines".into(),
+                kind: Some(EncodingKind::Framing),
+                facts: facts.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                ..Default::default()
+            },
+        )])
+    }
+
+    /// A declared framing is judged by its facts as an official one is.
+    #[test]
+    fn a_declared_framing_is_judged_by_its_frozen_facts() {
+        let lines = "com.acme.lines@1";
+        let served = vec![framing(lines)];
+        let dialled = vec![framing(lines), provider("Client")];
+        let both = vec![(
+            "app".to_string(),
+            vec![protocol("Served", served.clone()), protocol("Dialled", dialled.clone())],
+        )];
+        let alone = vec![("app".to_string(), vec![protocol("Served", served.clone())])];
+        let on = |schemas: &[(String, Vec<FrozenUnit>)], encodings, parameters: &[FrozenUnit]| {
+            on_connection_among(schemas, Packages::default(), encodings, parameters)
+        };
+
+        // Both ways, naming the protocol: as `datagram@3`, on a connection alone.
+        let named = declared_framing("both", "named");
+        assert!(on(&alone, &named, &served));
+        assert_eq!(why_lockstep(lines, &named), None);
+        let c = package_connection_among(&alone, Packages::default(), &named).unwrap().unwrap();
+        assert_eq!(c.framing, lines);
+
+        // Both ways, unnamed: as `jsonrpc@1`, a client-provided one takes the
+        // others along.
+        let unnamed = declared_framing("both", "unnamed");
+        assert!(!on(&alone, &unnamed, &served));
+        assert!(on(&both, &unnamed, &served));
+        assert_eq!(why_lockstep(lines, &unnamed), Some(Lockstep::UnnamedServerProvided));
+
+        // One way: as `datagram@1`, never for the server's.
+        let one = declared_framing("one", "named");
+        assert!(!on(&both, &one, &served));
+        assert!(on(&both, &one, &dialled));
+        assert_eq!(why_lockstep(lines, &one), Some(Lockstep::OneDirection));
+    }
+
     #[test]
     fn why_a_framing_is_lockstep_is_read_from_its_facts() {
-        assert_eq!(why_lockstep("datagram@1"), Some(Lockstep::OneDirection));
-        assert_eq!(why_lockstep("datagram"), Some(Lockstep::OneDirection));
+        assert_eq!(why_lockstep("datagram@1", &BTreeMap::new()), Some(Lockstep::OneDirection));
+        assert_eq!(why_lockstep("datagram", &BTreeMap::new()), Some(Lockstep::OneDirection));
         assert_eq!(
-            why_lockstep("jsonrpc@1"),
+            why_lockstep("jsonrpc@1", &BTreeMap::new()),
             Some(Lockstep::UnnamedServerProvided)
         );
         assert_eq!(
-            why_lockstep("json-rpc"),
+            why_lockstep("json-rpc", &BTreeMap::new()),
             Some(Lockstep::UnnamedServerProvided)
         );
-        assert_eq!(why_lockstep("datagram@2"), None);
-        assert_eq!(why_lockstep("datagram@3"), None);
-        assert_eq!(why_lockstep("com.acme.lines@1"), Some(Lockstep::Unknown));
+        assert_eq!(why_lockstep("datagram@2", &BTreeMap::new()), None);
+        assert_eq!(why_lockstep("datagram@3", &BTreeMap::new()), None);
+        assert_eq!(why_lockstep("com.acme.lines@1", &BTreeMap::new()), Some(Lockstep::Unknown));
     }
 
     #[test]
