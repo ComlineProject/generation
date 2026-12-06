@@ -273,6 +273,7 @@ mod tests {
             grammar: None,
             calls: None,
             directions: None,
+            facts: BTreeMap::new(),
             has_vectors: false,
         }
     }
