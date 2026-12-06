@@ -54,7 +54,7 @@ fn hellos() -> Vec<(String, GenerateRequest, connections::PackageConnection)> {
             let req = request(&fx, language);
             // A package whose protocols disagree on a connection has no Hello
             // to build, and no generator emits one.
-            if let Ok(Some(connection)) = facts::comline2_connection(&req) {
+            if let Ok(Some(connection)) = facts::per_protocol_connection(&req) {
                 out.push((format!("{} ({language})", fx.name), req, connection));
             }
         }
@@ -103,7 +103,7 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
 fn subset() -> (GenerateRequest, connections::PackageConnection) {
     let fx = corpus().into_iter().find(|fx| fx.name == "connections_subset").unwrap();
     let req = request(&fx, "rust");
-    let connection = facts::comline2_connection(&req).unwrap().unwrap();
+    let connection = facts::per_protocol_connection(&req).unwrap().unwrap();
     (req, connection)
 }
 
@@ -160,7 +160,7 @@ fn any_subset_assembled_is_the_hello_of_a_package_of_just_those_protocols() {
         let chosen: Vec<&str> =
             names.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, n)| *n).collect();
         let reduced = only(&req, &chosen);
-        let connection = facts::comline2_connection(&reduced).unwrap().unwrap();
+        let connection = facts::per_protocol_connection(&reduced).unwrap().unwrap();
         let (expected, _) = facts::hello(&reduced, &connection).unwrap();
 
         let entries: Vec<_> = parts.protocols.iter().filter(|p| chosen.contains(&p.name.as_str())).collect();
