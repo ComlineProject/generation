@@ -19,8 +19,8 @@ members = [
 # Local iteration against a sibling `core` checkout — uncomment to build
 # `comline-core` from the working tree instead of the pinned git rev. Re-comment
 # before pushing; CI has no sibling checkout.
-[patch."https://github.com/ComlineProject/core"]
-comline-core = { path = "../core/core" }
+# [patch."https://github.com/ComlineProject/core"]
+# comline-core = { path = "../core/core" }
 
 [profile.release]
 opt-level = 2
