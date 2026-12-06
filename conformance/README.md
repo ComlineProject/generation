@@ -46,6 +46,10 @@ cargo test -p comline-codegen-rust --test conformance                    # check
 CONFORMANCE_BLESS=1 cargo test -p comline-codegen-rust --test conformance # regenerate goldens
 ```
 
+The other ways to run a generator, on a real package or built into the CLI,
+are in the docs:
+[Testing a generator](https://comlineproject.github.io/docs/developer/extending/testing-generators/).
+
 A blessed golden is **a snapshot of what the generator does now**, not a
 statement of what it *should* do. When a generator changes, the diff shows up in
 that change's PR and the golden is re-blessed deliberately.

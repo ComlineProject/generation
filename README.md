@@ -1,5 +1,47 @@
 # Code & Library Generation
 
+The shared, language-neutral half of Comline's code generation. **Nothing here
+generates code for a package by itself**, and no language's generator lives
+here: generators are their own repositories, and the `comline` CLI is what
+runs them over a package.
+
+| Crate | What it is |
+|---|---|
+| [`codegen/`](codegen) (`comline-codegen`) | The contract every generator is built against: the request and response types, the `Registry`, the generator protocol (`serve_stdio`), the shared checks, and `comline.toml`'s definition |
+| [`conformance/`](conformance) (`comline-conformance`) | The fixture corpus and the harness a generator runs over it, in its own test suite |
+| [`doc-markdown/`](doc-markdown), [`doc-html/`](doc-html) | The official documentation renderers behind `comline doc` |
+
+```
+comline-core ──► comline-codegen ──► comline-rust, comline-typescript, … ──► comline CLI
+  (schemas → IR)   (this repository)    (IR → files, one repo per language)    (runs it all)
+```
+
+What happens in one `comline generation` run, from schemas to files on disk, is
+in the docs: [How generation works](https://comlineproject.github.io/docs/guides/codegen/how-generation-works/).
+
+## Testing a generator
+
+Generators are tested in their own repositories, not here. To test a specific
+language's generator, whether that's running its tests, generating code from a
+real package with it, or building the CLI with it, see
+[Testing a generator](https://comlineproject.github.io/docs/developer/extending/testing-generators/)
+in the docs.
+
+## Testing a change to this repository
+
+A change to `comline-codegen` or the corpus shows up in the generators. Patch
+them onto your checkout in the generator's workspace `Cargo.toml` (paths
+relative to it):
+
+```toml
+[patch."https://github.com/ComlineProject/generation"]
+comline-codegen = { path = "../../generation/codegen" }
+comline-conformance = { path = "../../generation/conformance" }
+```
+
+and run [its test suite](https://comlineproject.github.io/docs/developer/extending/testing-generators/#1-its-test-suite).
+Changed goldens belong in the generator's PR that pins the new revision. Here, `cargo test` covers only what needs no generator.
+
 ## Feature support
 
 What each generator implements, and the conformance fixtures that prove it, is
