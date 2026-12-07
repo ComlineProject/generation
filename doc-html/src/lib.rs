@@ -1015,7 +1015,7 @@ fn wire_summary(out: &mut String, p: &ProtocolSummary) {
                 ChoiceSource::Annotation(key) => code(&format!("@{key}")),
                 ChoiceSource::PackageDefault(key) => format!("config.idp {}", code(key)),
                 ChoiceSource::CoreDefault => "core&#39;s default".to_string(),
-                ChoiceSource::Framing => "JSON-RPC&#39;s format".to_string(),
+                ChoiceSource::Envelope => "JSON-RPC&#39;s format".to_string(),
                 ChoiceSource::Other(other) => esc(other),
             };
             vec![row.key.to_string(), value, from]

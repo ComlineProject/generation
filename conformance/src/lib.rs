@@ -130,10 +130,10 @@ pub fn corpus() -> Vec<Fixture> {
         // it is proven here (see `comline_codegen::features`).
         unions(),
         large_fixed_arrays_nested(),
-        framing_jsonrpc(),
+        envelope_jsonrpc(),
         handshake_none(),
-        framing_datagram3(),
-        handshake_comline2(),
+        envelope_call3(),
+        handshake_2(),
         lockstep(),
         connections(),
         connections_async(),
@@ -798,16 +798,16 @@ fn large_fixed_arrays_nested() -> Fixture {
     )
 }
 
-/// A protocol that picks JSON-RPC framing with `@framing`.
-fn framing_jsonrpc() -> Fixture {
+/// A protocol that picks JSON-RPC envelope with `@envelope`.
+fn envelope_jsonrpc() -> Fixture {
     Fixture::one(
-        "framing_jsonrpc",
+        "envelope_jsonrpc",
         "conformance",
         vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Speaks JSON-RPC".to_string(),
             parameters: vec![FrozenUnit::Property {
-                name: "framing".to_string(),
-                value: ConfigValue::Str("jsonrpc".to_string()),
+                name: "envelope".to_string(),
+                value: ConfigValue::Str("jsonrpc@1".to_string()),
             }],
             name: "Rpc".to_string(),
             functions: vec![function("ping", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
@@ -816,17 +816,17 @@ fn framing_jsonrpc() -> Fixture {
     )
 }
 
-/// A protocol on `datagram@3`, which calls by wire number: two functions
+/// A protocol on `comline.call@3`, which calls by wire number: two functions
 /// whose numbers (from the facts the harness supplies) aren't their positions.
-fn framing_datagram3() -> Fixture {
+fn envelope_call3() -> Fixture {
     Fixture::one(
-        "framing_datagram3",
+        "envelope_call3",
         "conformance",
         vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Calls by wire number".to_string(),
             parameters: vec![FrozenUnit::Property {
-                name: "framing".to_string(),
-                value: ConfigValue::Str("datagram@3".to_string()),
+                name: "envelope".to_string(),
+                value: ConfigValue::Str("comline.call@3".to_string()),
             }],
             name: "Counter".to_string(),
             functions: vec![
@@ -838,22 +838,22 @@ fn framing_datagram3() -> Fixture {
     )
 }
 
-/// `comline@2` on `datagram@3`, in the dictionary form with a parameter.
-fn handshake_comline2() -> Fixture {
+/// `comline.handshake@2` on `comline.call@3`, in the dictionary form with a parameter.
+fn handshake_2() -> Fixture {
     Fixture::one(
-        "handshake_comline2",
+        "handshake_2",
         "conformance",
         vec![FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Checks compatibility by facts".to_string(),
             parameters: vec![
                 FrozenUnit::Property {
-                    name: "framing".to_string(),
-                    value: ConfigValue::Str("datagram@3".to_string()),
+                    name: "envelope".to_string(),
+                    value: ConfigValue::Str("comline.call@3".to_string()),
                 },
                 FrozenUnit::Property {
                     name: "handshake".to_string(),
                     value: ConfigValue::Dict(vec![
-                        ("name".to_string(), ConfigValue::Str("comline@2".to_string())),
+                        ("name".to_string(), ConfigValue::Str("comline.handshake@2".to_string())),
                         ("newer_consumer".to_string(), ConfigValue::Name("refuse".to_string())),
                     ]),
                 },
@@ -875,21 +875,21 @@ fn handshake_comline2() -> Fixture {
 /// spelled as core's are, `::`-joined (`chat::admin`), where the schemas'
 /// are `/`-joined (`chat/admin`) as the CLI builds them from the paths.
 pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> comline_codegen::facts::PackageFacts {
-    use comline_codegen::facts::{EncodingFacts, FunctionFacts, PackageFacts, ProtocolFacts};
+    use comline_codegen::facts::{WireEntryFacts, FunctionFacts, PackageFacts, ProtocolFacts};
     let mut protocols = vec![];
-    let mut encodings: Vec<EncodingFacts> = vec![];
+    let mut wire_entries: Vec<WireEntryFacts> = vec![];
     let mut add = |kind: &str, name: &str, params: std::collections::BTreeMap<String, String>| {
-        let e = comline_core::compat::encoding(kind, name, params);
-        if !encodings.iter().any(|x| x.param_hash == e.param_hash) {
-            encodings.push(EncodingFacts { kind: e.kind, name: e.name, params: e.params, param_hash: e.param_hash });
+        let e = comline_core::compat::wire_facts(kind, name, params);
+        if !wire_entries.iter().any(|x| x.param_hash == e.param_hash) {
+            wire_entries.push(WireEntryFacts { kind: e.kind, name: e.name, params: e.params, param_hash: e.param_hash });
         }
     };
-    add("format", &comline_codegen::encodings::canonical(wire_format), Default::default());
+    add("format", &comline_codegen::wire::canonical(wire_format), Default::default());
     let mut number = 0u16;
     for (namespace, units) in schemas {
         for unit in units {
             let FrozenUnit::Protocol(unit_items::Protocol { name, parameters, functions, .. }) = unit else { continue };
-            add("framing", &comline_codegen::connections::framing_name(parameters), Default::default());
+            add("envelope", &comline_codegen::connections::envelope_name(parameters), Default::default());
             let handshake = comline_codegen::connections::handshake_value(parameters);
             add("handshake", &handshake.name, handshake.wire_params());
             let names: Vec<&str> = functions
@@ -925,12 +925,12 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
         id: Some("0123456789abcdef0123456789abcdef".to_string()),
         version: "0.1.0".to_string(),
         protocols,
-        encodings,
+        wire_entries,
     }
 }
 
 /// A package that uses only a dependency's types, where the dependency also
-/// declares a protocol under the defaults (`datagram@3`, `comline@2`), as core
+/// declares a protocol under the defaults (`comline.call@3`, `comline.handshake@2`), as core
 /// writes them into it. The package has no protocol of its own, so nothing
 /// needs its facts and it has no connection: the dependency's protocol is a
 /// type to generate, not something to address, check or serve.
@@ -968,7 +968,7 @@ pub fn dependency_and_own_protocols() -> Fixture {
 
 /// A package with no dependencies whose protocol is in a schema under a
 /// folder (`src/chat/admin.ids`, namespace `chat/admin`), on the defaults
-/// (`datagram@3`, `comline@2`). Its facts spell the namespace `chat::admin`,
+/// (`comline.call@3`, `comline.handshake@2`). Its facts spell the namespace `chat::admin`,
 /// as core's do, so finding them takes comparing the two spellings.
 /// (`tests/nested_protocols.rs` checks what every generator builds from.)
 pub fn nested_protocol() -> Fixture {
@@ -985,7 +985,7 @@ pub fn nested_protocol() -> Fixture {
 }
 
 /// Two applications in one package, each with a protocol per side, all on the
-/// defaults (`datagram@3`, `comline@2`): `Chat` and `Events` in `conformance`
+/// defaults (`comline.call@3`, `comline.handshake@2`): `Chat` and `Events` in `conformance`
 /// are the public application, `Admin` and `Alerts` in `conformance/admin` the
 /// private one. A server can provide `Chat` alone, or `Chat` and `Admin`, and a
 /// client only `Events`, and the Hello each sends then lists just those and
@@ -1006,12 +1006,12 @@ fn connections_subset() -> Fixture {
                 .collect::<Vec<_>>(),
             vec![
                 FrozenUnit::Property {
-                    name: "framing".to_string(),
-                    value: ConfigValue::Str("datagram@3".to_string()),
+                    name: "envelope".to_string(),
+                    value: ConfigValue::Str("comline.call@3".to_string()),
                 },
                 FrozenUnit::Property {
                     name: "handshake".to_string(),
-                    value: ConfigValue::Str("comline@2".to_string()),
+                    value: ConfigValue::Str("comline.handshake@2".to_string()),
                 },
             ],
         ]
@@ -1068,18 +1068,18 @@ fn dependency_greeting(units: Vec<FrozenUnit>) -> (String, Vec<FrozenUnit>) {
     ("localdeps/greeting".to_string(), units)
 }
 
-/// A protocol with the framing and handshake core writes by default.
+/// A protocol with the envelope and handshake core writes by default.
 fn defaulted_protocol(name: &str) -> FrozenUnit {
     FrozenUnit::Protocol(unit_items::Protocol {
         docstring: String::new(),
         parameters: vec![
             FrozenUnit::Property {
-                name: "framing".to_string(),
-                value: ConfigValue::Str("datagram@3".to_string()),
+                name: "envelope".to_string(),
+                value: ConfigValue::Str("comline.call@3".to_string()),
             },
             FrozenUnit::Property {
                 name: "handshake".to_string(),
-                value: ConfigValue::Str("comline@2".to_string()),
+                value: ConfigValue::Str("comline.handshake@2".to_string()),
             },
         ],
         name: name.to_string(),
@@ -1107,7 +1107,7 @@ fn handshake_none() -> Fixture {
                 },
                 FrozenUnit::Unverified(vec![
                     Guarantee::SchemaAgreement,
-                    Guarantee::EncodingAgreement,
+                    Guarantee::WireAgreement,
                 ]),
             ],
             name: "Gateway".to_string(),
@@ -1117,7 +1117,7 @@ fn handshake_none() -> Fixture {
     )
 }
 
-/// The Protocols guide's `Mail`, on the lockstep `datagram` framing (no
+/// The Protocols guide's `Mail`, on the lockstep `comline.call@1` envelope (no
 /// version), which gets a `<Proto>Dispatcher` and a `<Proto>Client`: a
 /// function that returns a string and throws, with a call
 /// timeout, and one that returns an array.
@@ -1145,8 +1145,8 @@ fn lockstep() -> Fixture {
             FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "Lockstep".to_string(),
                 parameters: vec![FrozenUnit::Property {
-                    name: "framing".to_string(),
-                    value: ConfigValue::Str("datagram".to_string()),
+                    name: "envelope".to_string(),
+                    value: ConfigValue::Str("comline.call@1".to_string()),
                 }],
                 name: "Mail".to_string(),
                 functions: vec![send_message, function("fetch_inbox", vec![], Some("Message[]"), vec![])],
@@ -1157,21 +1157,21 @@ fn lockstep() -> Fixture {
 }
 
 /// Two protocols on one connection: `Chat`, which the accepting side
-/// provides over `datagram@2`, and `Events`, which the dialling side does.
+/// provides over `comline.call@2`, and `Events`, which the dialling side does.
 /// `connections`, with `async`: the same protocols, generated for an async
 /// driver where a generator has one.
 fn connections_async() -> Fixture {
     Fixture { name: "connections_async", ..connections() }.with_async()
 }
 
-/// [`connections`] over JSON-RPC: `Chat` names only its framing and joins
+/// [`connections`] over JSON-RPC: `Chat` names only its envelope and joins
 /// the connection `Events` is on; `Events` qualifies its method names.
 fn connections_jsonrpc() -> Fixture {
-    let jsonrpc = FrozenUnit::Property { name: "framing".to_string(), value: ConfigValue::Str("jsonrpc".to_string()) };
+    let jsonrpc = FrozenUnit::Property { name: "envelope".to_string(), value: ConfigValue::Str("jsonrpc@1".to_string()) };
     let qualified = FrozenUnit::Property {
-        name: "framing".to_string(),
+        name: "envelope".to_string(),
         value: ConfigValue::Dict(vec![
-            ("name".to_string(), ConfigValue::Str("jsonrpc".to_string())),
+            ("name".to_string(), ConfigValue::Str("jsonrpc@1".to_string())),
             ("method_names".to_string(), ConfigValue::Name("qualified".to_string())),
         ]),
     };
@@ -1179,10 +1179,10 @@ fn connections_jsonrpc() -> Fixture {
     for (_, units) in &mut fixture.schemas {
         for unit in units {
             if let FrozenUnit::Protocol(unit_items::Protocol { name, parameters, .. }) = unit {
-                let framing = if name == "Chat" { jsonrpc.clone() } else { qualified.clone() };
+                let envelope = if name == "Chat" { jsonrpc.clone() } else { qualified.clone() };
                 for p in parameters.iter_mut() {
-                    if matches!(p, FrozenUnit::Property { name, .. } if name == "framing") {
-                        *p = framing.clone();
+                    if matches!(p, FrozenUnit::Property { name, .. } if name == "envelope") {
+                        *p = envelope.clone();
                     }
                 }
             }
@@ -1192,9 +1192,9 @@ fn connections_jsonrpc() -> Fixture {
 }
 
 fn connections() -> Fixture {
-    let datagram2 = || FrozenUnit::Property {
-        name: "framing".to_string(),
-        value: ConfigValue::Str("datagram@2".to_string()),
+    let call2 = || FrozenUnit::Property {
+        name: "envelope".to_string(),
+        value: ConfigValue::Str("comline.call@2".to_string()),
     };
     Fixture::one(
         "connections",
@@ -1202,7 +1202,7 @@ fn connections() -> Fixture {
         vec![
             FrozenUnit::Protocol(unit_items::Protocol {
                 docstring: "What the server provides".to_string(),
-                parameters: vec![datagram2()],
+                parameters: vec![call2()],
                 name: "Chat".to_string(),
                 functions: vec![function("send", vec![arg("n", PrimitiveType::U32)], Some("u32"), vec![])],
                 span: (0, 0),
@@ -1214,7 +1214,7 @@ fn connections() -> Fixture {
                         name: "provider".to_string(),
                         value: ConfigValue::Name("Client".to_string()),
                     },
-                    datagram2(),
+                    call2(),
                 ],
                 name: "Events".to_string(),
                 functions: vec![
@@ -1227,14 +1227,14 @@ fn connections() -> Fixture {
     )
 }
 
-/// [`connections`] under the defaults core writes into a protocol, `datagram@3`
-/// and `comline@2`: the server's `Services`, the client's `ClientServices`, and
+/// [`connections`] under the defaults core writes into a protocol, `comline.call@3`
+/// and `comline.handshake@2`: the server's `Services`, the client's `ClientServices`, and
 /// the handshake between them.
 fn connections_default() -> Fixture {
     let defaults = || {
         vec![
-            FrozenUnit::Property { name: "framing".to_string(), value: ConfigValue::Str("datagram@3".to_string()) },
-            FrozenUnit::Property { name: "handshake".to_string(), value: ConfigValue::Str("comline@2".to_string()) },
+            FrozenUnit::Property { name: "envelope".to_string(), value: ConfigValue::Str("comline.call@3".to_string()) },
+            FrozenUnit::Property { name: "handshake".to_string(), value: ConfigValue::Str("comline.handshake@2".to_string()) },
         ]
     };
     Fixture::one(

@@ -4,7 +4,7 @@
 //!
 //! - [`ASYNC_UNUSED`]: `async = true`, but no protocol is on a connection.
 //! - [`NO_PACKAGE_CONNECTION`]: the protocols on connections disagree on a
-//!   framing or handshake, so the generators leave out the package's `serve`
+//!   envelope or handshake, so the generators leave out the package's `serve`
 //!   and `connect`.
 //! - [`NO_CONNECTION_PROTOCOLS`]: the quiet case of the same, a note: no
 //!   protocol is on a connection, so there's nothing to serve.
@@ -32,14 +32,14 @@ use comline_core::schema::ir::frozen::unit_items;
 
 use crate::connections;
 use crate::features::{self, State};
-use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
+use crate::protocol::{WireMapping, GenerateRequest, Packages};
 use crate::Resolved;
 
 /// `async = true` on a package where no protocol runs on a connection, so the
 /// output is the same as without it. Package-level: no unit.
 pub const ASYNC_UNUSED: DiagnosticCode = DiagnosticCode::warning("generation::async-unused");
 
-/// The package's protocols on connections disagree on the framing or the
+/// The package's protocols on connections disagree on the envelope or the
 /// handshake, so there's no one connection to serve them on: no package
 /// `serve` / `connect`, though each protocol still has its own. Its unit is
 /// the first protocol that disagrees with the first on a connection.
@@ -92,34 +92,34 @@ pub fn generation(
 }
 
 /// The [`METHOD_NAME_CLASH`] errors for `schemas`: protocols on one
-/// connection whose bare method names a side couldn't tell apart. `framings`
-/// is what each framing the package can see states, by canonical name, as the
-/// generation request's `encodings` carries them. One per function and side,
+/// connection whose bare method names a side couldn't tell apart. `envelopes`
+/// is what each envelope the package can see states, by canonical name, as the
+/// generation request's `wire` carries them. One per function and side,
 /// as [`connections::bare_name_clashes`] counts them, with the same wording.
 ///
 /// A package's dependencies aren't known here, so only `std`'s protocols are
 /// left out; see [`method_name_clashes_in`].
 pub fn method_name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
-    framings: &BTreeMap<String, EncodingMapping>,
+    envelopes: &BTreeMap<String, WireMapping>,
 ) -> Vec<Diagnostic> {
-    method_name_clashes_among(schemas, Packages::default(), framings)
+    method_name_clashes_among(schemas, Packages::default(), envelopes)
 }
 
 /// [`method_name_clashes`] for the request: only the protocols its package
 /// reaches ([`connections::reached`]) take part, so a dependency's protocol
 /// that shares a function name with the package's own is no clash.
 pub fn method_name_clashes_in(request: &GenerateRequest) -> Vec<Diagnostic> {
-    method_name_clashes_among(&request.schemas, request.packages(), &request.encodings)
+    method_name_clashes_among(&request.schemas, request.packages(), &request.wire)
 }
 
 /// [`method_name_clashes`] for a package with these `packages`.
 pub fn method_name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
-    framings: &BTreeMap<String, EncodingMapping>,
+    envelopes: &BTreeMap<String, WireMapping>,
 ) -> Vec<Diagnostic> {
-    connections::name_clashes_among(schemas, packages, framings)
+    connections::name_clashes_among(schemas, packages, envelopes)
         .into_iter()
         .map(|clash| Diagnostic::new(METHOD_NAME_CLASH, clash.message()).with_unit(clash.second))
         .collect()
@@ -127,9 +127,9 @@ pub fn method_name_clashes_among(
 
 /// `async = true` changes only protocols on a connection; with none, the
 /// output is the same as without it, which looks like the setting did nothing.
-/// A protocol is on one by default when its framing's frames go both ways and
+/// A protocol is on one by default when its envelope's frames go both ways and
 /// name the protocol, so that's a package whose protocols are all lockstep:
-/// each on a framing that keeps it off a connection
+/// each on an envelope that keeps it off a connection
 /// ([`connections::why_lockstep`]), which the message names.
 fn async_unused(request: &GenerateRequest) -> Option<Diagnostic> {
     if !request.async_api {
@@ -141,9 +141,9 @@ fn async_unused(request: &GenerateRequest) -> Option<Diagnostic> {
         return None;
     }
 
-    let lockstep: Vec<String> = framings_in_use(request)
+    let lockstep: Vec<String> = envelopes_in_use(request)
         .iter()
-        .filter_map(|framing| lockstep_description(framing))
+        .filter_map(|envelope| lockstep_description(envelope))
         .collect();
 
     let why = if lockstep.is_empty() {
@@ -164,24 +164,24 @@ fn async_unused(request: &GenerateRequest) -> Option<Diagnostic> {
     ))
 }
 
-/// The framings the package's protocols are on, canonical (`jsonrpc`,
-/// `datagram@2`, `com.acme.lines@1`), once each. A dependency's protocols
+/// The envelopes the package's protocols are on, canonical (`jsonrpc@1`,
+/// `comline.call@2`, `com.acme.lines@1`), once each. A dependency's protocols
 /// aren't the package's: they aren't on its connection to begin with.
-fn framings_in_use(request: &GenerateRequest) -> BTreeSet<String> {
+fn envelopes_in_use(request: &GenerateRequest) -> BTreeSet<String> {
     connections::protocols(&request.schemas)
         .filter(|(namespace, name, _, _)| {
             connections::reached(request.packages(), namespace, name)
         })
-        .map(|(_, _, parameters, _)| connections::framing_name(parameters))
+        .map(|(_, _, parameters, _)| connections::envelope_name(parameters))
         .collect()
 }
 
-/// A framing for a message about protocols that aren't on a connection: its
+/// An envelope for a message about protocols that aren't on a connection: its
 /// title, and why its protocols stay off one unless the client provides
-/// them. `None` for a framing that has no such reason (its frames go both
+/// them. `None` for an envelope that has no such reason (its frames go both
 /// ways and name the protocol), where a protocol is on a connection already.
-fn lockstep_description(framing: &str) -> Option<String> {
-    let reason = match connections::why_lockstep(framing)? {
+fn lockstep_description(envelope: &str) -> Option<String> {
+    let reason = match connections::why_lockstep(envelope)? {
         connections::Lockstep::OneDirection => {
             "its frames go one way, so the server can't call the client"
         }
@@ -189,19 +189,19 @@ fn lockstep_description(framing: &str) -> Option<String> {
             "its frames don't name the protocol, and none of its protocols is client-provided"
         }
         connections::Lockstep::Unknown => {
-            "a framing of the package's own: a protocol on it is on a connection only when \
+            "an envelope of the package's own: a protocol on it is on a connection only when \
              the client provides it"
         }
     };
 
     Some(format!(
         "{} ({reason})",
-        connections::framing_title(framing)
+        connections::envelope_title(envelope)
     ))
 }
 
 /// The package's `serve` / `connect` need its protocols on one connection;
-/// when they disagree on the framing or handshake, the generators leave them
+/// when they disagree on the envelope or handshake, the generators leave them
 /// out, which would otherwise look like they forgot.
 fn package_connection(
     request: &GenerateRequest,
@@ -231,17 +231,17 @@ fn no_connection_protocols(
     request: &GenerateRequest,
     connections_doc: Option<&str>,
 ) -> Option<Diagnostic> {
-    let framings = framings_in_use(request);
+    let envelopes = envelopes_in_use(request);
 
-    if framings.is_empty() {
+    if envelopes.is_empty() {
         return None;
     }
 
-    // Each framing's title and why it keeps its protocols off a connection;
+    // Each envelope's title and why it keeps its protocols off a connection;
     // one with no such reason (not expected here) is just its title.
-    let framings: Vec<String> = framings
+    let envelopes: Vec<String> = envelopes
         .iter()
-        .map(|f| lockstep_description(f).unwrap_or_else(|| connections::framing_title(f)))
+        .map(|f| lockstep_description(f).unwrap_or_else(|| connections::envelope_title(f)))
         .collect();
 
     let page = connections_doc
@@ -253,7 +253,7 @@ fn no_connection_protocols(
         format!(
             "no package `Services` / `serve` / `connect` - every protocol is \
              server-provided on {}, and none is on a connection{page}",
-            framings.join(" or ")
+            envelopes.join(" or ")
         ),
     ))
 }
@@ -342,8 +342,8 @@ mod tests {
         }
     }
 
-    fn framing(f: &str) -> FrozenUnit {
-        property("framing", ConfigValue::Str(f.to_string()))
+    fn envelope(f: &str) -> FrozenUnit {
+        property("envelope", ConfigValue::Str(f.to_string()))
     }
 
     fn provider(p: &str) -> FrozenUnit {
@@ -387,11 +387,11 @@ mod tests {
                 language: "toy".into(),
                 version: "1.0.0".into(),
             },
-            wire_format: "packed@1".into(),
+            wire_format: "comline.packed@1".into(),
             external_std: false,
             validate_on_decode: ValidateOnDecode::default(),
             async_api: false,
-            encodings: BTreeMap::new(),
+            wire: BTreeMap::new(),
             facts: None,
             dependencies: vec![],
             provenance: Default::default(),
@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn async_with_every_protocol_lockstep_is_a_package_level_warning() {
-        let mut request = request(app(vec![protocol("Chat", vec![framing("jsonrpc")], &[])]));
+        let mut request = request(app(vec![protocol("Chat", vec![envelope("jsonrpc")], &[])]));
         request.async_api = true;
 
         let found = generation(&request, None, None);
@@ -511,15 +511,15 @@ mod tests {
         assert_eq!(d.unit.as_deref(), Some("app::B"));
         assert_eq!(
             d.message,
-            "no package `serve` / `connect` - `app::A` runs the `comline@1` handshake and \
+            "no package `serve` / `connect` - `app::A` runs the `comline.handshake@1` handshake and \
              `app::B` the `none` one, so there's no one connection to serve them on; each \
              protocol still has its own"
         );
 
-        // On the framing, too.
+        // On the envelope, too.
         let request = self::request(app(vec![
             protocol("A", vec![], &[]),
-            protocol("B", vec![provider("Client"), framing("jsonrpc")], &[]),
+            protocol("B", vec![provider("Client"), envelope("jsonrpc")], &[]),
         ]));
         let found = generation(&request, None, None);
         assert_eq!(found.len(), 1, "{found:?}");
@@ -527,7 +527,7 @@ mod tests {
         assert!(
             found[0]
                 .message
-                .contains("`datagram@2` connection and `app::B` on a `jsonrpc` one"),
+                .contains("`comline.call@2` connection and `app::B` on a `jsonrpc@1` one"),
             "{found:?}"
         );
     }
@@ -549,7 +549,7 @@ mod tests {
         let mut request = request;
         request.schemas = vec![(
             "localdeps/greeting".into(),
-            vec![protocol("B", vec![framing("jsonrpc")], &[])],
+            vec![protocol("B", vec![envelope("jsonrpc")], &[])],
         )];
         assert_eq!(generation(&request, None, None).len(), 1);
         request.dependencies = vec!["localdeps".into()];
@@ -558,7 +558,7 @@ mod tests {
 
     #[test]
     fn no_protocol_on_a_connection_is_a_note_with_the_generators_page() {
-        let request = request(app(vec![protocol("Chat", vec![framing("jsonrpc")], &[])]));
+        let request = request(app(vec![protocol("Chat", vec![envelope("jsonrpc")], &[])]));
         let expected = "no package `Services` / `serve` / `connect` - every protocol is \
                         server-provided on JSON-RPC (its frames don't name the protocol, and none \
                         of its protocols is client-provided), and none is on a connection";
@@ -589,17 +589,17 @@ mod tests {
     }
 
     #[test]
-    fn a_framing_of_the_packages_own_is_named_as_such() {
+    fn a_envelope_of_the_packages_own_is_named_as_such() {
         let request = request(app(vec![protocol(
             "Chat",
-            vec![framing("com.acme.lines@1")],
+            vec![envelope("com.acme.lines@1")],
             &[],
         )]));
         let found = generation(&request, None, None);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(
             found[0].message.contains(
-                "server-provided on `com.acme.lines@1` (a framing of the package's own: a \
+                "server-provided on `com.acme.lines@1` (an envelope of the package's own: a \
                  protocol on it is on a connection only when the client provides it)"
             ),
             "{found:?}"
@@ -687,11 +687,11 @@ mod tests {
     #[test]
     fn bare_method_names_that_clash_are_errors_naming_the_second_protocol() {
         let schemas = app(vec![
-            protocol("Chat", vec![framing("jsonrpc")], &["send", "count"]),
-            protocol("Admin", vec![framing("jsonrpc")], &["send"]),
+            protocol("Chat", vec![envelope("jsonrpc")], &["send", "count"]),
+            protocol("Admin", vec![envelope("jsonrpc")], &["send"]),
             protocol(
                 "Events",
-                vec![provider("Client"), framing("jsonrpc")],
+                vec![provider("Client"), envelope("jsonrpc")],
                 &["send"],
             ),
         ]);
@@ -705,8 +705,8 @@ mod tests {
         assert_eq!(
             d.message,
             "protocols `app::Chat` and `app::Admin` both have a function `send`, and the server \
-             provides both on one `jsonrpc` connection, where bare method names can't tell them \
-             apart - use `@framing = { name = \"jsonrpc\", method_names = qualified }` on either"
+             provides both on one `jsonrpc@1` connection, where bare method names can't tell them \
+             apart - use `@envelope = { name = \"jsonrpc@1\", method_names = qualified }` on either"
         );
 
         // The messages are the strings the old check gave.
@@ -717,19 +717,19 @@ mod tests {
 
         // Off a connection there's nothing to confuse.
         let lockstep = app(vec![
-            protocol("Chat", vec![framing("jsonrpc")], &["send"]),
-            protocol("Admin", vec![framing("jsonrpc")], &["send"]),
+            protocol("Chat", vec![envelope("jsonrpc")], &["send"]),
+            protocol("Admin", vec![envelope("jsonrpc")], &["send"]),
         ]);
         assert!(method_name_clashes(&lockstep, &BTreeMap::new()).is_empty());
     }
 
-    /// What the request's dependencies decide: a dependency's `jsonrpc`
+    /// What the request's dependencies decide: a dependency's `jsonrpc@1`
     /// protocol sharing a function name with the package's own is no clash,
     /// two of the package's own are.
     #[test]
     fn a_dependencys_method_names_are_not_clashes_in_the_request() {
-        let jsonrpc = || vec![framing("jsonrpc")];
-        let client = || vec![provider("Client"), framing("jsonrpc")];
+        let jsonrpc = || vec![envelope("jsonrpc")];
+        let client = || vec![provider("Client"), envelope("jsonrpc")];
         let schemas = vec![
             (
                 "app".to_string(),
@@ -746,7 +746,7 @@ mod tests {
 
         // Without knowing the dependency, `Greeter` is a protocol like any.
         let mut request = request(schemas);
-        let found = method_name_clashes(&request.schemas, &request.encodings);
+        let found = method_name_clashes(&request.schemas, &request.wire);
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].unit.as_deref(), Some("localdeps/greeting::Greeter"));
         assert_eq!(method_name_clashes_in(&request), found);
@@ -756,7 +756,7 @@ mod tests {
         request.dependencies = vec!["localdeps".into()];
         assert!(method_name_clashes_in(&request).is_empty());
         assert!(
-            method_name_clashes_among(&request.schemas, request.packages(), &request.encodings)
+            method_name_clashes_among(&request.schemas, request.packages(), &request.wire)
                 .is_empty()
         );
         assert!(connections::name_clashes_in(&request).is_empty());

@@ -13,7 +13,7 @@ pub mod config;
 pub mod connections;
 pub mod doc_model;
 pub mod docs;
-pub mod encodings;
+pub mod wire;
 pub mod facts;
 pub mod features;
 pub mod modules;
@@ -378,7 +378,7 @@ mod tests {
             external_std: false,
             validate_on_decode: Default::default(),
             async_api: false,
-            encodings: Default::default(),
+            wire: Default::default(),
             facts: None,
             dependencies: vec![],
             provenance: Default::default(),

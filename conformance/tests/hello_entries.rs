@@ -28,7 +28,7 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
         external_std: fx.external_std,
         validate_on_decode: ValidateOnDecode::Off,
         async_api: fx.async_api,
-        encodings: comline_codegen::encodings::official_for(language),
+        wire: comline_codegen::wire::official_for(language),
         facts: None,
         dependencies,
         provenance: Default::default(),
@@ -45,7 +45,7 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
     req
 }
 
-/// Every fixture whose package connection runs `comline@2`, for each
+/// Every fixture whose package connection runs `comline.handshake@2`, for each
 /// language: its request and connection.
 fn hellos() -> Vec<(String, GenerateRequest, connections::PackageConnection)> {
     let mut out = vec![];
@@ -54,7 +54,7 @@ fn hellos() -> Vec<(String, GenerateRequest, connections::PackageConnection)> {
             let req = request(&fx, language);
             // A package whose protocols disagree on a connection has no Hello
             // to build, and no generator emits one.
-            if let Ok(Some(connection)) = facts::comline2_connection(&req) {
+            if let Ok(Some(connection)) = facts::handshake2_connection(&req) {
                 out.push((format!("{} ({language})", fx.name), req, connection));
             }
         }
@@ -68,7 +68,7 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
     // Not vacuous: the corpus has several packages with a Hello.
     let names: Vec<&str> = hellos.iter().map(|(name, _, _)| name.as_str()).collect();
     for expected in [
-        "handshake_comline2 (rust)",
+        "handshake_2 (rust)",
         "connections_default (typescript)",
         "nested_protocol (rust)",
         "dependency_and_own_protocols (typescript)",
@@ -95,7 +95,7 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
         assert_eq!(entries, listed, "{name}");
         // Canonical: ascending by number, each protocol's function numbers too.
         assert!(parts.protocols.windows(2).all(|w| w[0].number < w[1].number), "{name}");
-        assert!(parts.encodings.windows(2).all(|w| w[0] < w[1]), "{name}");
+        assert!(parts.wire_entries.windows(2).all(|w| w[0] < w[1]), "{name}");
     }
 }
 
@@ -103,7 +103,7 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
 fn subset() -> (GenerateRequest, connections::PackageConnection) {
     let fx = corpus().into_iter().find(|fx| fx.name == "connections_subset").unwrap();
     let req = request(&fx, "rust");
-    let connection = facts::comline2_connection(&req).unwrap().unwrap();
+    let connection = facts::handshake2_connection(&req).unwrap().unwrap();
     (req, connection)
 }
 
@@ -150,7 +150,7 @@ fn any_subset_assembled_is_the_hello_of_a_package_of_just_those_protocols() {
     let (req, connection) = subset();
     let parts = facts::hello_parts(&req, &connection).unwrap();
     let names: Vec<&str> = parts.protocols.iter().map(|p| p.name.as_str()).collect();
-    // The encodings are the connection's, so they're the same bytes in every
+    // The wire entries are the connection's, so they're the same bytes in every
     // Hello, up to the protocols: a Hello that lists none is those and a zero
     // count.
     let mut header = parts.assemble(std::iter::empty());
@@ -160,13 +160,13 @@ fn any_subset_assembled_is_the_hello_of_a_package_of_just_those_protocols() {
         let chosen: Vec<&str> =
             names.iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0).map(|(_, n)| *n).collect();
         let reduced = only(&req, &chosen);
-        let connection = facts::comline2_connection(&reduced).unwrap().unwrap();
+        let connection = facts::handshake2_connection(&reduced).unwrap().unwrap();
         let (expected, _) = facts::hello(&reduced, &connection).unwrap();
 
         let entries: Vec<_> = parts.protocols.iter().filter(|p| chosen.contains(&p.name.as_str())).collect();
         let bytes = parts.assemble(entries.iter().copied());
         assert_eq!(bytes, expected, "{chosen:?}");
-        assert_eq!(&bytes[..header.len()], &header[..], "{chosen:?}: the encodings are listed once, the same");
+        assert_eq!(&bytes[..header.len()], &header[..], "{chosen:?}: the wire entries are listed once, the same");
 
         // However they are given, and however many times.
         let mut shuffled: Vec<_> = entries.iter().rev().chain(entries.iter()).copied().collect();

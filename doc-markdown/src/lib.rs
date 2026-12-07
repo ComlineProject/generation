@@ -710,7 +710,7 @@ fn wire_summary(out: &mut String, p: &ProtocolSummary) {
             ChoiceSource::Annotation(key) => format!("`@{key}`"),
             ChoiceSource::PackageDefault(key) => format!("config.idp `{key}`"),
             ChoiceSource::CoreDefault => "core's default".to_string(),
-            ChoiceSource::Framing => "JSON-RPC's format".to_string(),
+            ChoiceSource::Envelope => "JSON-RPC's format".to_string(),
             ChoiceSource::Other(other) => other.clone(),
         };
         let _ = writeln!(out, "| {} | {} | {from} |", row.key, cell(&value));

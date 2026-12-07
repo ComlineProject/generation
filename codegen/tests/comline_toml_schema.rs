@@ -54,7 +54,7 @@ external_std = false
 package_versions = "latest"
 validate_on_decode = { off = "checked by the gateway" }
 async = false
-encodings = { "com.acme.lines@1" = "acme::LinesFraming", "jsonrpc@1" = { type = "Rpc", package = "rpc", version = "^1" } }
+wire = { "com.acme.lines@1" = "acme::LinesEnvelope", "jsonrpc@1" = { type = "Rpc", package = "rpc", version = "^1" } }
 
 [[generate.target]]
 language = "rust"
@@ -68,7 +68,7 @@ package_versions = ["0.3.0", "0.4.0"]
 external_std = true
 validate_on_decode = "collect"
 async = true
-encodings = { "com.acme.lines@1" = "mine::Lines" }
+wire = { "com.acme.lines@1" = "mine::Lines" }
 flatten = true
 
 [doc]
@@ -140,12 +140,12 @@ fn every_comline_toml_the_parser_accepts_is_valid() {
             continue;
         };
         // Except the retired key, which parses only to be refused by name.
-        if parsed.generate.default_framing.is_some()
+        if parsed.generate.default_envelope.is_some()
             || parsed
                 .generate
                 .targets
                 .iter()
-                .any(|t| t.default_framing.is_some())
+                .any(|t| t.default_envelope.is_some())
         {
             continue;
         }
@@ -169,7 +169,7 @@ fn the_schema_rejects_what_the_parser_or_resolver_rejects() {
         "[generat]\n",
         "[generate]\noutt = \"x\"\n",
         "[[generate.target]]\nlanguage = \"rust\"\nlang_verison = \"1.85\"\n",
-        "[generate]\nencodings = { \"x@1\" = { type = \"T\", pakage = \"p\" } }\n",
+        "[generate]\nwire = { \"x@1\" = { type = \"T\", pakage = \"p\" } }\n",
         // A wrong enum value.
         "[generate]\nmode = \"dylib\"\n",
         "[[generate.target]]\nmode = \"library\"\n",
@@ -182,7 +182,7 @@ fn the_schema_rejects_what_the_parser_or_resolver_rejects() {
         "[generate]\nasync = \"yes\"\n",
         "[[generate.target]]\ntimeout = 0\n",
         // The retired key.
-        "[generate]\ndefault_framing = \"datagram\"\n",
+        "[generate]\ndefault_envelope = \"comline.call@1\"\n",
     ] {
         assert!(
             !validator.is_valid(&as_json(bad)),

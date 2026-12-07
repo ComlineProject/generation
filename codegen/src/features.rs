@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use comline_core::schema::idl::annotations::{
-    DEFAULT_FORMAT, FORMAT_JSON, FORMAT_MSGPACK, FORMAT_PACKED, FRAMING_JSONRPC, HANDSHAKE_NONE,
+    DEFAULT_FORMAT, FORMAT_JSON, FORMAT_MSGPACK, FORMAT_PACKED, ENVELOPE_JSONRPC, HANDSHAKE_NONE,
 };
 use comline_core::schema::ir::frozen::types::{PrimitiveType, TypeRef};
 use comline_core::schema::ir::frozen::unit_items;
@@ -57,10 +57,10 @@ pub enum Feature {
     LibMode,
     ExternalStd,
     ValidateOnDecode,
-    FramingJsonRpc,
+    EnvelopeJsonRpc,
     HandshakeNone,
-    FramingDatagram3,
-    HandshakeComline2,
+    EnvelopeCall3,
+    Handshake2,
     Connections,
     Async,
     FormatPacked,
@@ -91,10 +91,10 @@ impl Feature {
         Feature::LibMode,
         Feature::ExternalStd,
         Feature::ValidateOnDecode,
-        Feature::FramingJsonRpc,
+        Feature::EnvelopeJsonRpc,
         Feature::HandshakeNone,
-        Feature::FramingDatagram3,
-        Feature::HandshakeComline2,
+        Feature::EnvelopeCall3,
+        Feature::Handshake2,
         Feature::Connections,
         Feature::Async,
         Feature::FormatPacked,
@@ -125,10 +125,10 @@ impl Feature {
             Feature::LibMode => "lib-mode",
             Feature::ExternalStd => "external-std",
             Feature::ValidateOnDecode => "validate-on-decode",
-            Feature::FramingJsonRpc => "framing-jsonrpc",
+            Feature::EnvelopeJsonRpc => "envelope-jsonrpc",
             Feature::HandshakeNone => "handshake-none",
-            Feature::FramingDatagram3 => "framing-datagram3",
-            Feature::HandshakeComline2 => "handshake-comline2",
+            Feature::EnvelopeCall3 => "envelope-call3",
+            Feature::Handshake2 => "handshake-2",
             Feature::Connections => "connections",
             Feature::Async => "async",
             Feature::FormatPacked => "format-packed",
@@ -165,13 +165,13 @@ impl Feature {
             Feature::LibMode => "`lib` mode",
             Feature::ExternalStd => "`external_std`",
             Feature::ValidateOnDecode => "`validate_on_decode`",
-            Feature::FramingJsonRpc => "JSON-RPC framing",
+            Feature::EnvelopeJsonRpc => "JSON-RPC envelope",
             Feature::HandshakeNone => "no handshake",
-            Feature::FramingDatagram3 => "`datagram@3` framing",
-            Feature::HandshakeComline2 => "`comline@2` handshake",
+            Feature::EnvelopeCall3 => "`comline.call@3` envelope",
+            Feature::Handshake2 => "`comline.handshake@2` handshake",
             Feature::Connections => "connections",
             Feature::Async => "`async`",
-            Feature::FormatPacked => "the `packed@1` format",
+            Feature::FormatPacked => "the `comline.packed@1` format",
             Feature::FormatJson => "the `json@1` format",
             Feature::FormatMsgPack => "the `msgpack@1` format",
             Feature::Bounds => "bounds",
@@ -203,21 +203,21 @@ impl Feature {
             Feature::LibMode => "`--mode lib`: a buildable package, not bare source files",
             Feature::ExternalStd => "`[generate] external_std`: `std` referenced as its own package",
             Feature::ValidateOnDecode => "`[generate] validate_on_decode`: decoding runs the checks",
-            Feature::FramingJsonRpc => "`@framing = \"jsonrpc\"` (or as the package default)",
+            Feature::EnvelopeJsonRpc => "`@envelope = \"jsonrpc\"` (or as the package default)",
             Feature::HandshakeNone => "`@handshake = \"none\"` (or as the package default)",
-            Feature::FramingDatagram3 => {
-                "`@framing = \"datagram@3\"` (or as the package default): calls addressed by wire numbers"
+            Feature::EnvelopeCall3 => {
+                "`@envelope = \"comline.call@3\"` (or as the package default): calls addressed by wire numbers"
             }
-            Feature::HandshakeComline2 => {
-                "`@handshake = \"comline@2\"` (or as the package default): compatibility checked by each \
+            Feature::Handshake2 => {
+                "`@handshake = \"comline.handshake@2\"` (or as the package default): compatibility checked by each \
                  version's facts, calls the peer lacks failing locally"
             }
             Feature::Connections => {
-                "protocols on a connection, with calls in both directions: `datagram@3` (the default) \
-                 or `datagram@2`, or `@provider = Client` / `Multiple`"
+                "protocols on a connection, with calls in both directions: `comline.call@3` (the default) \
+                 or `comline.call@2`, or `@provider = Client` / `Multiple`"
             }
             Feature::Async => "`[generate] async`: connection protocols get async handlers and senders",
-            Feature::FormatPacked => "`wire.format = \"packed@1\"`, the default: fixed-width fields, no tags",
+            Feature::FormatPacked => "`wire.format = \"comline.packed@1\"`, the default: fixed-width fields, no tags",
             Feature::FormatJson => "`wire.format = \"json@1\"`",
             Feature::FormatMsgPack => "`wire.format = \"msgpack@1\"`",
             Feature::Bounds => {
@@ -365,8 +365,8 @@ pub struct Options {
     /// The package's `wire.format`, canonical; `None` is the default.
     pub wire_format: Option<String>,
     pub async_api: bool,
-    /// The mappings, for what their framings state.
-    pub encodings: BTreeMap<String, crate::protocol::EncodingMapping>,
+    /// The mappings, for what their envelopes state.
+    pub wire: BTreeMap<String, crate::protocol::WireMapping>,
 }
 
 impl Options {
@@ -377,7 +377,7 @@ impl Options {
             validate_on_decode: req.validate_on_decode,
             wire_format: Some(req.wire_format.clone()),
             async_api: req.async_api,
-            encodings: req.encodings.clone(),
+            wire: req.wire.clone(),
         }
     }
 }
@@ -531,23 +531,23 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
                 }) => {
                     let owner = Owner::declared("protocol", name);
                     push(Feature::Protocols, owner.clone(), Some(*span));
-                    // Core has already applied the package's `wire.framing`.
-                    if crate::connections::framing(parameters).name == FRAMING_JSONRPC {
-                        push(Feature::FramingJsonRpc, owner.clone(), Some(*span));
+                    // Core has already applied the package's `wire.envelope`.
+                    if crate::connections::envelope(parameters).name == ENVELOPE_JSONRPC {
+                        push(Feature::EnvelopeJsonRpc, owner.clone(), Some(*span));
                     }
-                    let framing = crate::connections::framing_name(parameters);
-                    formatted |= !crate::encodings::writes_json(&options.encodings, &framing);
+                    let envelope = crate::connections::envelope_name(parameters);
+                    formatted |= !crate::wire::writes_json(&options.wire, &envelope);
                     // Core has already applied the package's default here.
                     if annotation(parameters, "handshake") == Some(HANDSHAKE_NONE) {
                         push(Feature::HandshakeNone, owner.clone(), Some(*span));
                     }
-                    if framing == crate::facts::FRAMING_DATAGRAM3 {
-                        push(Feature::FramingDatagram3, owner.clone(), Some(*span));
+                    if envelope == crate::facts::ENVELOPE_CALL3 {
+                        push(Feature::EnvelopeCall3, owner.clone(), Some(*span));
                     }
                     if crate::connections::handshake_name(parameters)
-                        == crate::facts::HANDSHAKE_COMLINE2
+                        == crate::facts::HANDSHAKE_2
                     {
-                        push(Feature::HandshakeComline2, owner.clone(), Some(*span));
+                        push(Feature::Handshake2, owner.clone(), Some(*span));
                     }
                     if crate::connections::on_connection(schemas, parameters) {
                         push(Feature::Connections, owner.clone(), Some(*span));
@@ -1362,11 +1362,11 @@ mod tests {
             ..Options::default()
         };
         // A lockstep client/server protocol has no async form.
-        let datagram1 = FrozenUnit::Property {
-            name: "framing".into(),
-            value: ConfigValue::Str("datagram".into()),
+        let call1 = FrozenUnit::Property {
+            name: "envelope".into(),
+            value: ConfigValue::Str("comline.call@1".into()),
         };
-        let lockstep = [("api".to_string(), vec![protocol("Chat", vec![datagram1])])];
+        let lockstep = [("api".to_string(), vec![protocol("Chat", vec![call1])])];
         assert_eq!(
             ids(&used(&lockstep, &asynchronous)),
             ["protocols", "format-packed"]
@@ -1403,7 +1403,7 @@ mod tests {
         // JSON-RPC carries JSON, and a package without protocols encodes
         // nothing.
         let jsonrpc = FrozenUnit::Property {
-            name: "framing".into(),
+            name: "envelope".into(),
             value: ConfigValue::Str("jsonrpc".into()),
         };
         let rpc = [("api".to_string(), vec![protocol(vec![jsonrpc])])];
