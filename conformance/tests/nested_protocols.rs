@@ -18,17 +18,17 @@ fn request(fx: &Fixture) -> GenerateRequest {
         schemas: fx.schemas.clone(),
         package: PackageMeta { name: "conformance".into(), version: "0.0.0".into() },
         target: TargetLanguage { language: "rust".into(), version: "1.85.0".into() },
-        wire_format: "packed@1".into(),
+        wire_format: "comline.packed@1".into(),
         external_std: false,
         validate_on_decode: ValidateOnDecode::Off,
         async_api: false,
-        encodings: comline_codegen::encodings::official_for("rust"),
+        wire: comline_codegen::wire::official_for("rust"),
         facts: None,
         dependencies: vec![],
         provenance: Default::default(),
     };
     assert!(facts::needed_in(&req));
-    req.facts = Some(facts_for(&fx.schemas, "packed@1"));
+    req.facts = Some(facts_for(&fx.schemas, "comline.packed@1"));
     req
 }
 
@@ -46,7 +46,7 @@ fn a_nested_protocol_finds_its_facts() {
     let req = request(&nested_protocol());
     facts::check(&req).unwrap();
 
-    let connection = facts::comline2_connection(&req).unwrap().unwrap();
+    let connection = facts::handshake2_connection(&req).unwrap().unwrap();
     let (_, hello) = facts::hello(&req, &connection).unwrap();
     let hello: Vec<_> = hello.iter().map(|p| (p.namespace.as_str(), p.name.as_str(), p.number)).collect();
     assert_eq!(hello, [("chat/admin", "Admin", 0)]);

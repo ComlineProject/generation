@@ -237,11 +237,11 @@ pub struct Generate {
     pub mode: Option<String>,
     /// Version selection shared by every target unless overridden.
     pub package_versions: Option<VersionSpec>,
-    /// Moved to config.idp's `wire = { framing = "..." }`: the framing is part
+    /// Moved to config.idp's `wire = { envelope = "..." }`: the envelope is part
     /// of the schema, which both ends must agree on. Read only to say so, and
     /// left out of the JSON Schema, so an editor flags it.
     #[schemars(skip)]
-    pub default_framing: Option<String>,
+    pub default_envelope: Option<String>,
     /// `true`: reference `comline_std` as its own package instead of inlining
     /// it, shared by every target unless overridden. Only a generator that
     /// knows how (today, Rust's) acts on it. Defaults on in `lib` mode, off in
@@ -259,38 +259,38 @@ pub struct Generate {
     #[serde(rename = "async")]
     #[schemars(extend("default" = false))]
     pub async_api: Option<bool>,
-    /// Which type implements each encoding (format, framing, handshake) in
-    /// the generated code, by encoding name:
-    /// `encodings = { "com.acme.lines@1" = "acme::LinesFraming" }`, or with
+    /// Which type implements each wire entry (format, envelope, handshake) in
+    /// the generated code, by wire entry name:
+    /// `wire = { "com.acme.lines@1" = "acme::LinesEnvelope" }`, or with
     /// the package it comes from, `{ type = "...", package = "...", version
     /// = "..." }`. Overrides the declaring package's suggested mapping, and
-    /// maps an encoding that has none. A target's own `encodings` override
+    /// maps a wire entry that has none. A target's own `wire` override
     /// these, name by name.
-    pub encodings: EncodingMap,
+    pub wire: WireMap,
     /// `[[generate.target]]` blocks.
     #[serde(rename = "target")]
     pub targets: Vec<Target>,
 }
 
-/// `encodings = { ... }`, by encoding name as written.
-pub type EncodingMap = std::collections::BTreeMap<String, EncodingEntry>;
+/// `wire = { ... }`, by wire entry name as written.
+pub type WireMap = std::collections::BTreeMap<String, WireEntry>;
 
-/// One entry of `encodings`: the type alone, or with its package.
+/// One entry of `wire`: the type alone, or with its package.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(untagged)]
-pub enum EncodingEntry {
-    /// The type implementing the encoding, e.g. `"acme::LinesFraming"`.
+pub enum WireEntry {
+    /// The type implementing the wire entry, e.g. `"acme::LinesEnvelope"`.
     Type(String),
     /// The type and the package it comes from, e.g.
-    /// `{ type = "LinesFraming", package = "acme-encodings", version = "^0.2" }`.
-    Full(EncodingTable),
+    /// `{ type = "LinesEnvelope", package = "acme-wire", version = "^0.2" }`.
+    Full(WireTable),
 }
 
-/// The table form of an `encodings` entry.
+/// The table form of an `wire` entry.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct EncodingTable {
-    /// The type implementing the encoding, as the generated code names it.
+pub struct WireTable {
+    /// The type implementing the wire entry, as the generated code names it.
     #[serde(rename = "type")]
     pub ty: String,
     /// The package the type comes from.
@@ -299,14 +299,14 @@ pub struct EncodingTable {
     pub version: Option<String>,
 }
 
-impl EncodingEntry {
-    pub fn mapping(&self) -> crate::protocol::EncodingMapping {
+impl WireEntry {
+    pub fn mapping(&self) -> crate::protocol::WireMapping {
         match self {
-            EncodingEntry::Type(ty) => crate::protocol::EncodingMapping {
+            WireEntry::Type(ty) => crate::protocol::WireMapping {
                 type_path: ty.clone(),
                 ..Default::default()
             },
-            EncodingEntry::Full(t) => crate::protocol::EncodingMapping {
+            WireEntry::Full(t) => crate::protocol::WireMapping {
                 type_path: t.ty.clone(),
                 package: t.package.clone(),
                 version: t.version.clone(),
@@ -316,16 +316,16 @@ impl EncodingEntry {
     }
 }
 
-/// `[generate]`'s `encodings` with a target's over them, by canonical
+/// `[generate]`'s `wire` with a target's over them, by canonical
 /// name, so `jsonrpc@1` in one and `json-rpc` in the other are the same
 /// entry and the target's wins.
-fn merge_encodings(
-    section: &EncodingMap,
-    target: &EncodingMap,
-) -> std::collections::BTreeMap<String, crate::protocol::EncodingMapping> {
+fn merge_wire(
+    section: &WireMap,
+    target: &WireMap,
+) -> std::collections::BTreeMap<String, crate::protocol::WireMapping> {
     let mut merged = std::collections::BTreeMap::new();
     for (name, entry) in section.iter().chain(target) {
-        merged.insert(crate::encodings::canonical(name), entry.mapping());
+        merged.insert(crate::wire::canonical(name), entry.mapping());
     }
     merged
 }
@@ -370,9 +370,9 @@ pub struct Target {
     /// This target's version selection. Overrides
     /// `[generate] package_versions`.
     pub package_versions: Option<VersionSpec>,
-    /// Moved to config.idp; see [`Generate::default_framing`].
+    /// Moved to config.idp; see [`Generate::default_envelope`].
     #[schemars(skip)]
-    pub default_framing: Option<String>,
+    pub default_envelope: Option<String>,
     /// Whether this target references `comline_std` as its own package.
     /// Overrides `[generate] external_std`.
     pub external_std: Option<bool>,
@@ -388,10 +388,10 @@ pub struct Target {
     /// senders. Overrides `[generate] async`.
     #[serde(rename = "async")]
     pub async_api: Option<bool>,
-    /// Which type implements each encoding, by encoding name, for this
-    /// target. Overrides `[generate] encodings`, name by name.
+    /// Which type implements each wire entry, by wire entry name, for this
+    /// target. Overrides `[generate] wire entries`, name by name.
     #[serde(default)]
-    pub encodings: EncodingMap,
+    pub wire: WireMap,
     /// `lib` mode only: write the crate straight into `out` instead of
     /// `<out>/<language>/`. Target-only (no `[generate]` default, no flag/env)
     /// — a shared `out` across several `lib` targets needs the per-language
@@ -625,9 +625,9 @@ pub struct ResolvedTarget {
     pub validate_on_decode_off: Option<String>,
     /// See [`Generate::async_api`].
     pub async_api: bool,
-    /// [`Generate::encodings`] with the target's over them, by canonical
-    /// encoding name.
-    pub encodings: std::collections::BTreeMap<String, crate::protocol::EncodingMapping>,
+    /// [`Generate::wire`] with the target's over them, by canonical
+    /// wire entry name.
+    pub wire: std::collections::BTreeMap<String, crate::protocol::WireMapping>,
 }
 
 /// Merge `comline.toml`, the congregation's declared languages and CLI flags
@@ -664,10 +664,10 @@ pub fn resolve(
     work_dir: &Path,
     ov: &Overrides,
 ) -> Result<Vec<ResolvedTarget>> {
-    let moved = std::iter::once(&cfg.generate.default_framing)
-        .chain(cfg.generate.targets.iter().map(|t| &t.default_framing));
+    let moved = std::iter::once(&cfg.generate.default_envelope)
+        .chain(cfg.generate.targets.iter().map(|t| &t.default_envelope));
     if let Some(written) = moved.flatten().next() {
-        return Err(moved_default_framing(written));
+        return Err(moved_default_envelope(written));
     }
 
     if let Some(t) = cfg.generate.targets.iter().find(|t| t.language.is_empty()) {
@@ -740,11 +740,11 @@ pub fn resolve(
                         layout: None,
                         mode: None,
                         package_versions: None,
-                        default_framing: None,
+                        default_envelope: None,
                         external_std: None,
                         validate_on_decode: None,
                         async_api: None,
-                        encodings: Default::default(),
+                        wire: Default::default(),
                         flatten: false,
                     }]
                 } else {
@@ -944,22 +944,22 @@ pub fn resolve(
             validate_on_decode,
             validate_on_decode_off,
             async_api: t.async_api.or(cfg.generate.async_api).unwrap_or(false),
-            encodings: merge_encodings(&cfg.generate.encodings, &t.encodings),
+            wire: merge_wire(&cfg.generate.wire, &t.wire),
         });
     }
 
     Ok(resolved)
 }
 
-/// `default_framing` left `comline.toml`: the framing is part of the schema,
+/// `default_envelope` left `comline.toml`: the envelope is part of the schema,
 /// which both ends of a connection must agree on, so the package declares it.
-fn moved_default_framing(written: &str) -> miette::Report {
-    let framing = annotations::canonical_value("framing", written).unwrap_or(written);
+fn moved_default_envelope(written: &str) -> miette::Report {
+    let envelope = annotations::canonical_value("envelope", written).unwrap_or(written);
     miette!(
-        "`default_framing` moved from {FILE_NAME} to config.idp\n  \
-         help: drop it here, and declare the package's framing in config.idp:\n      \
-         wire = {{ framing = \"{framing}\" }}\n  \
-         Protocols with no `@framing` default to `datagram@3` without it."
+        "`default_envelope` moved from {FILE_NAME} to config.idp\n  \
+         help: drop it here, and declare the package's envelope in config.idp:\n      \
+         wire = {{ envelope = \"{envelope}\" }}\n  \
+         Protocols with no `@envelope` default to `comline.call@3` without it."
     )
 }
 
@@ -1427,8 +1427,8 @@ mod tests {
     }
 
     #[test]
-    fn default_framing_says_it_moved_to_config_idp() {
-        let cfg = parse("[generate]\ndefault_framing = \"json-rpc\"\n");
+    fn default_envelope_says_it_moved_to_config_idp() {
+        let cfg = parse("[generate]\ndefault_envelope = \"json-rpc\"\n");
         let declared = [DeclaredLang {
             language: "rust".into(),
             lang_version: "1.80".into(),
@@ -1441,22 +1441,22 @@ mod tests {
         );
         // The hint is ready to paste, in the canonical spelling.
         assert!(
-            message.contains("wire = { framing = \"jsonrpc\" }"),
+            message.contains("wire = { envelope = \"jsonrpc@1\" }"),
             "{message}"
         );
     }
 
     #[test]
-    fn a_target_default_framing_says_it_moved_too() {
+    fn a_target_default_envelope_says_it_moved_too() {
         let cfg = parse(
             "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\
-             default_framing = \"datagram\"\n",
+             default_envelope = \"comline.call@1\"\n",
         );
         let error = resolve(&cfg, &[], Path::new("/x"), &Overrides::default()).unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("wire = { framing = \"datagram\" }"),
+                .contains("wire = { envelope = \"comline.call@1\" }"),
             "{error}"
         );
     }
@@ -1476,20 +1476,20 @@ mod tests {
     }
 
     #[test]
-    fn a_targets_encodings_override_the_sections_by_canonical_name() {
+    fn a_targets_wire_overrides_the_sections_by_canonical_name() {
         let cfg: ComlineToml = toml::from_str(
             "[generate]\n\
-             encodings = { \"jsonrpc@1\" = \"section::Rpc\", \"com.acme.cbor@1\" = \"section::Cbor\" }\n\
+             wire = { \"jsonrpc@1\" = \"section::Rpc\", \"com.acme.cbor@1\" = \"section::Cbor\" }\n\
              [[generate.target]]\n\
              language = \"rust\"\n\
-             encodings = { \"json-rpc\" = { type = \"mine::Rpc\", package = \"mine\", version = \"1\" } }\n",
+             wire = { \"json-rpc\" = { type = \"mine::Rpc\", package = \"mine\", version = \"1\" } }\n",
         )
         .unwrap();
-        let merged = merge_encodings(&cfg.generate.encodings, &cfg.generate.targets[0].encodings);
+        let merged = merge_wire(&cfg.generate.wire, &cfg.generate.targets[0].wire);
         let keys: Vec<&str> = merged.keys().map(String::as_str).collect();
-        assert_eq!(keys, ["com.acme.cbor@1", "jsonrpc"]);
-        assert_eq!(merged["jsonrpc"].type_path, "mine::Rpc");
-        assert_eq!(merged["jsonrpc"].package.as_deref(), Some("mine"));
+        assert_eq!(keys, ["com.acme.cbor@1", "jsonrpc@1"]);
+        assert_eq!(merged["jsonrpc@1"].type_path, "mine::Rpc");
+        assert_eq!(merged["jsonrpc@1"].package.as_deref(), Some("mine"));
         assert_eq!(merged["com.acme.cbor@1"].type_path, "section::Cbor");
         assert_eq!(merged["com.acme.cbor@1"].package, None);
     }

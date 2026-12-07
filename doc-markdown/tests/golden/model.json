@@ -199,17 +199,17 @@
             "schema": "api",
             "name": "Orders",
             "format": {
-              "value": "packed@1",
+              "value": "comline.packed@1",
               "params": {},
               "source": "core_default"
             },
-            "framing": {
-              "value": "datagram@2",
+            "envelope": {
+              "value": "comline.call@2",
               "params": {},
               "source": "core_default"
             },
             "handshake": {
-              "value": "comline@1",
+              "value": "comline.handshake@1",
               "params": {},
               "source": "core_default"
             },
@@ -225,7 +225,7 @@
                 }
               },
               {
-                "guarantee": "encoding_agreement",
+                "guarantee": "wire_agreement",
                 "held": true,
                 "causes": [],
                 "reason": null,
@@ -234,7 +234,7 @@
                 }
               },
               {
-                "guarantee": "encoding_conformance",
+                "guarantee": "wire_conformance",
                 "held": true,
                 "causes": [],
                 "reason": null,

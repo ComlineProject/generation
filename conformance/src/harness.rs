@@ -150,7 +150,7 @@ fn request_for(
         external_std: options.external_std,
         validate_on_decode: options.validate_on_decode,
         async_api: options.async_api,
-        encodings: comline_codegen::encodings::official_for(g.language),
+        wire: comline_codegen::wire::official_for(g.language),
         facts: None,
         dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
         provenance: Default::default(),

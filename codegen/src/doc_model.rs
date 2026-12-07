@@ -250,7 +250,7 @@ pub struct UnitRef {
 #[serde(default)]
 pub struct ProtocolSummary {
     pub format: Choice,
-    pub framing: Choice,
+    pub envelope: Choice,
     pub handshake: Choice,
     pub unverified: bool,
     pub guarantees: Vec<GuaranteeRow>,
@@ -261,7 +261,7 @@ pub struct ProtocolSummary {
 pub struct Choice {
     pub value: String,
     pub params: BTreeMap<String, String>,
-    /// `annotation`, `package_default`, `core_default` or `framing`.
+    /// `annotation`, `package_default`, `core_default` or `envelope`.
     pub source: String,
 }
 
@@ -490,20 +490,20 @@ pub fn param_doc(own: Option<&Doc>, parent: Option<&Doc>, name: &str) -> String 
 /// Where one wire choice came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChoiceSource {
-    /// `@format`, `@framing` or `@handshake`: the key.
+    /// `@format`, `@envelope` or `@handshake`: the key.
     Annotation(&'static str),
-    /// config.idp: `handshake`, `wire.format` or `wire.framing`.
+    /// config.idp: `handshake`, `wire.format` or `wire.envelope`.
     PackageDefault(String),
     CoreDefault,
     /// Set by JSON-RPC's format.
-    Framing,
+    Envelope,
     Other(String),
 }
 
 /// One row of a wire summary's choices.
 #[derive(Debug, Clone)]
 pub struct ChoiceRow<'a> {
-    /// `format`, `framing` or `handshake`.
+    /// `format`, `envelope` or `handshake`.
     pub key: &'static str,
     pub value: &'a str,
     pub params: Vec<(&'a str, &'a str)>,
@@ -531,12 +531,12 @@ pub struct GuaranteeView<'a> {
 }
 
 impl ProtocolSummary {
-    /// The format, framing and handshake rows: the same rows as the
+    /// The format, envelope and handshake rows: the same rows as the
     /// language server's hover (`protocol_summary.rs`) and `comline inspect`.
     pub fn choices(&self) -> Vec<ChoiceRow<'_>> {
         [
             ("format", &self.format),
-            ("framing", &self.framing),
+            ("envelope", &self.envelope),
             ("handshake", &self.handshake),
         ]
         .into_iter()
@@ -555,7 +555,7 @@ impl ProtocolSummary {
                 }
                 "package_default" => ChoiceSource::PackageDefault(format!("wire.{key}")),
                 "core_default" => ChoiceSource::CoreDefault,
-                "framing" => ChoiceSource::Framing,
+                "envelope" => ChoiceSource::Envelope,
                 other => ChoiceSource::Other(other.to_string()),
             },
         })
@@ -892,7 +892,7 @@ pub fn entry(change: &Value, severity: &'static str) -> Entry {
             "gave_up_guarantees" => Some(format!("It gives up: {}.", list("guarantees"))),
             "restored_guarantees" => Some(format!("It keeps again: {}.", list("guarantees"))),
             "reordered_functions" => {
-                Some("Its functions moved, and its framing calls them by position.".to_string())
+                Some("Its functions moved, and its envelope calls them by position.".to_string())
             }
             "reordered_fields" => {
                 Some("Its fields moved, and a format in play keys them by position.".to_string())

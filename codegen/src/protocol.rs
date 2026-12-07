@@ -212,11 +212,11 @@ pub struct GenerateRequest {
     /// manifest to put it in.
     pub target: TargetLanguage,
     /// The package's wire format (`config.idp`'s `wire.format`), canonical:
-    /// `packed@1` (the default), `json@1` or `msgpack@1`. What the generated
+    /// `comline.packed@1` (the default), `json@1` or `msgpack@1`. What the generated
     /// code encodes with, except for JSON-RPC protocols, which carry JSON.
     ///
-    /// There's no framing here: core writes the package's `wire.framing`
-    /// into each protocol's IR, where [`crate::connections::framing`] reads
+    /// There's no envelope here: core writes the package's `wire.envelope`
+    /// into each protocol's IR, where [`crate::connections::envelope`] reads
     /// it.
     pub wire_format: String,
     /// `comline.toml`'s `[generate] external_std` - `true` means `std`
@@ -233,15 +233,15 @@ pub struct GenerateRequest {
     /// generator whose output is async anyway, or that has no connections,
     /// ignores it.
     pub async_api: bool,
-    /// The implementation each encoding the package uses maps to in this
-    /// target's language, by encoding name (`datagram@2`). Empty until
-    /// encodings are declared in `config.idp` (core#120).
+    /// The implementation each wire entry the package uses maps to in this
+    /// target's language, by wire entry name (`comline.call@2`). Empty until
+    /// wire entries are declared in `config.idp` (core#120).
     #[serde(default)]
-    pub encodings: BTreeMap<String, EncodingMapping>,
+    pub wire: BTreeMap<String, WireMapping>,
     /// The package version's facts (`comline_core::compat`): wire numbers,
     /// lines, shape and parameter hashes, the package id. Only for a
-    /// package with a protocol that needs them (`datagram@3`, which calls
-    /// by wire number, or `comline@2`: [`crate::facts::needed_in`]), and `None`
+    /// package with a protocol that needs them (`comline.call@3`, which calls
+    /// by wire number, or `comline.handshake@2`: [`crate::facts::needed_in`]), and `None`
     /// otherwise, which leaves the request as it was before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<crate::facts::PackageFacts>,
@@ -375,11 +375,11 @@ impl GenerateRequest {
     }
 }
 
-/// Where one encoding's implementation lives in the target's language, and
-/// what a framing's profile states that decides what's generated for it.
+/// Where one wire entry's implementation lives in the target's language, and
+/// what an envelope's profile states that decides what's generated for it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EncodingMapping {
-    /// The type implementing it: `comline_runtime::contract::Datagram2Framing`.
+pub struct WireMapping {
+    /// The type implementing it: `comline_runtime::contract::Call2Envelope`.
     pub type_path: String,
     /// The package it comes from, for a `lib` build's manifest.
     #[serde(default)]
@@ -387,10 +387,10 @@ pub struct EncodingMapping {
     /// That package's version requirement.
     #[serde(default)]
     pub version: Option<String>,
-    /// The grammar a framing writes a payload into (`json`), if any.
+    /// The grammar an envelope writes a payload into (`json`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grammar: Option<String>,
-    /// How a framing's frames say what they call (`by_name`).
+    /// How an envelope's frames say what they call (`by_name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<String>,
 }
@@ -751,8 +751,8 @@ mod tests {
             FrozenUnit::Namespace("demo".into()),
             FrozenUnit::Import(unit_items::Import { path: "std::Str".into(), alias: Some("S".into()), span: (3, 9) }),
             FrozenUnit::Property {
-                name: "framing".into(),
-                value: ConfigValue::Str("datagram@2".into()),
+                name: "envelope".into(),
+                value: ConfigValue::Str("comline.call@2".into()),
             },
         ]
     }
@@ -784,14 +784,14 @@ mod tests {
                 language: "toy".into(),
                 version: "2.1".into(),
             },
-            wire_format: "packed@1".into(),
+            wire_format: "comline.packed@1".into(),
             external_std: true,
             validate_on_decode: ValidateOnDecode::Collect,
             async_api: true,
-            encodings: BTreeMap::from([(
-                "datagram@2".into(),
-                EncodingMapping {
-                    type_path: "x::Datagram2".into(),
+            wire: BTreeMap::from([(
+                "comline.call@2".into(),
+                WireMapping {
+                    type_path: "x::Call2".into(),
                     package: Some("x".into()),
                     version: None,
                     ..Default::default()
@@ -830,7 +830,7 @@ mod tests {
                 req.external_std,
                 req.validate_on_decode,
                 req.async_api,
-                req.encodings
+                req.wire
             ),
         });
         Ok(files)
@@ -998,7 +998,7 @@ mod tests {
         round_trip(Request::generate(gen_request()));
         let mut bare = gen_request();
         bare.schemas.clear();
-        bare.encodings.clear();
+        bare.wire.clear();
         bare.mode = Mode::Code;
         bare.validate_on_decode = ValidateOnDecode::Off;
         round_trip(Request::generate(bare));
@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     #[test]
-    fn encodings_default_to_empty() {
+    fn wire_defaults_to_empty() {
         #[derive(Serialize)]
         struct Old {
             mode: Mode,
@@ -1057,7 +1057,7 @@ mod tests {
         assert_eq!(
             decoded,
             GenerateRequest {
-                encodings: BTreeMap::new(),
+                wire: BTreeMap::new(),
                 facts: None,
                 dependencies: vec![],
                 provenance: Default::default(),

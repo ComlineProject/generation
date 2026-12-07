@@ -80,15 +80,15 @@ Cancel an order.
 
 | | | from |
 |---|---|---|
-| format | `packed@1` | core's default |
-| framing | `datagram@2` | core's default |
-| handshake | `comline@1` | core's default |
+| format | `comline.packed@1` | core's default |
+| envelope | `comline.call@2` | core's default |
+| handshake | `comline.handshake@1` | core's default |
 
 **Guarantees**
 
 | guarantee | | why | accepted |
 |---|---|---|---|
 | schema agreement | held |  |  |
-| encoding agreement | held |  |  |
-| encoding conformance | held |  |  |
+| wire agreement | held |  |  |
+| wire conformance | held |  |  |
 | version honesty | held |  |  |

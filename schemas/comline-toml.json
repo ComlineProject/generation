@@ -113,45 +113,6 @@
       ],
       "description": "`[doc] versions`: every version, or a trimmed list."
     },
-    "EncodingEntry": {
-      "anyOf": [
-        {
-          "description": "The type implementing the encoding, e.g. `\"acme::LinesFraming\"`.",
-          "type": "string"
-        },
-        {
-          "allOf": [
-            {
-              "$ref": "#/definitions/EncodingTable"
-            }
-          ],
-          "description": "The type and the package it comes from, e.g.\n`{ type = \"LinesFraming\", package = \"acme-encodings\", version = \"^0.2\" }`."
-        }
-      ],
-      "description": "One entry of `encodings`: the type alone, or with its package."
-    },
-    "EncodingTable": {
-      "additionalProperties": false,
-      "description": "The table form of an `encodings` entry.",
-      "properties": {
-        "package": {
-          "description": "The package the type comes from.",
-          "type": "string"
-        },
-        "type": {
-          "description": "The type implementing the encoding, as the generated code names it.",
-          "type": "string"
-        },
-        "version": {
-          "description": "The version requirement on that package.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "type"
-      ],
-      "type": "object"
-    },
     "Generate": {
       "additionalProperties": false,
       "description": "The `[generate]` table.",
@@ -160,13 +121,6 @@
           "default": false,
           "description": "`true`: protocols on a connection get async handlers and senders\n(Rust's `AsyncConnection`), shared by every target unless overridden.\nA generator whose output is async anyway ignores it. Default `false`.",
           "type": "boolean"
-        },
-        "encodings": {
-          "additionalProperties": {
-            "$ref": "#/definitions/EncodingEntry"
-          },
-          "description": "Which type implements each encoding (format, framing, handshake) in\nthe generated code, by encoding name:\n`encodings = { \"com.acme.lines@1\" = \"acme::LinesFraming\" }`, or with\nthe package it comes from, `{ type = \"...\", package = \"...\", version\n= \"...\" }`. Overrides the declaring package's suggested mapping, and\nmaps an encoding that has none. A target's own `encodings` override\nthese, name by name.",
-          "type": "object"
         },
         "external_std": {
           "description": "`true`: reference `comline_std` as its own package instead of inlining\nit, shared by every target unless overridden. Only a generator that\nknows how (today, Rust's) acts on it. Defaults on in `lib` mode, off in\n`code` mode.",
@@ -240,6 +194,13 @@
               "type": "object"
             }
           ]
+        },
+        "wire": {
+          "additionalProperties": {
+            "$ref": "#/definitions/WireEntry"
+          },
+          "description": "Which type implements each wire entry (format, envelope, handshake) in\nthe generated code, by wire entry name:\n`wire = { \"com.acme.lines@1\" = \"acme::LinesEnvelope\" }`, or with\nthe package it comes from, `{ type = \"...\", package = \"...\", version\n= \"...\" }`. Overrides the declaring package's suggested mapping, and\nmaps a wire entry that has none. A target's own `wire` override\nthese, name by name.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -251,13 +212,6 @@
         "async": {
           "description": "Whether this target's protocols on a connection get async handlers and\nsenders. Overrides `[generate] async`.",
           "type": "boolean"
-        },
-        "encodings": {
-          "additionalProperties": {
-            "$ref": "#/definitions/EncodingEntry"
-          },
-          "description": "Which type implements each encoding, by encoding name, for this\ntarget. Overrides `[generate] encodings`, name by name.",
-          "type": "object"
         },
         "external_std": {
           "description": "Whether this target references `comline_std` as its own package.\nOverrides `[generate] external_std`.",
@@ -335,6 +289,13 @@
               "type": "object"
             }
           ]
+        },
+        "wire": {
+          "additionalProperties": {
+            "$ref": "#/definitions/WireEntry"
+          },
+          "description": "Which type implements each wire entry, by wire entry name, for this\ntarget. Overrides `[generate] wire entries`, name by name.",
+          "type": "object"
         }
       },
       "type": "object"
@@ -357,6 +318,45 @@
         }
       ],
       "description": "Which package versions to generate bindings for: `latest` (the working tree, the default), `all` (every committed version), or one version or a list of them, each a version string or commit hash."
+    },
+    "WireEntry": {
+      "anyOf": [
+        {
+          "description": "The type implementing the wire entry, e.g. `\"acme::LinesEnvelope\"`.",
+          "type": "string"
+        },
+        {
+          "allOf": [
+            {
+              "$ref": "#/definitions/WireTable"
+            }
+          ],
+          "description": "The type and the package it comes from, e.g.\n`{ type = \"LinesEnvelope\", package = \"acme-wire\", version = \"^0.2\" }`."
+        }
+      ],
+      "description": "One entry of `wire`: the type alone, or with its package."
+    },
+    "WireTable": {
+      "additionalProperties": false,
+      "description": "The table form of an `wire` entry.",
+      "properties": {
+        "package": {
+          "description": "The package the type comes from.",
+          "type": "string"
+        },
+        "type": {
+          "description": "The type implementing the wire entry, as the generated code names it.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The version requirement on that package.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
     }
   },
   "description": "`comline.toml`: where `comline generation` writes code, and how. Which\nlanguages are generated comes from `config.idp`'s\n`code_generation.languages`; this file says where each one lands.",

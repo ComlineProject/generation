@@ -2,39 +2,39 @@
 //! on the wire, and the hash a connection's handshake checks.
 //!
 //! A protocol runs on a `Connection` (the runtime's, calls in both
-//! directions) by what its framing's frames are, not by the framing's name:
+//! directions) by what its envelope's frames are, not by the envelope's name:
 //!
-//! - By default when the framing's frames go both ways (`directions: both`)
-//!   and name the protocol (`protocol: named`): `datagram@3`, the default, and
-//!   `datagram@2`.
+//! - By default when the envelope's frames go both ways (`directions: both`)
+//!   and name the protocol (`protocol: named`): `comline.call@3`, the default, and
+//!   `comline.call@2`.
 //! - Otherwise when the client provides it (`@provider = Client` or
-//!   `Multiple`), which core only allows with a framing that tells requests
+//!   `Multiple`), which core only allows with an envelope that tells requests
 //!   from replies.
-//! - On a framing whose frames go both ways but don't name the protocol
+//! - On an envelope whose frames go both ways but don't name the protocol
 //!   (`jsonrpc@1`), the frames look the same for every protocol. So once any
-//!   protocol on that framing is client-provided, every protocol on it shares
+//!   protocol on that envelope is client-provided, every protocol on it shares
 //!   the connection: the server's API shares the connection its calls to the
 //!   client use.
 //!
 //! The rest keep the lockstep `Client` / `Server`.
 //!
-//! The facts are the official framings' (`comline_core::encodings::official`).
-//! A framing of a package's own has none here yet: the IR doesn't carry them.
+//! The facts are the official envelopes' (`comline_core::wire::official`).
+//! An envelope of a package's own has none here yet: the IR doesn't carry them.
 //! Its protocols run on a connection only when each is client-provided
-//! itself, and one that is takes no other protocol on its framing along,
+//! itself, and one that is takes no other protocol on its envelope along,
 //! since nothing says its frames go both ways without naming the protocol.
 //!
 //! JSON-RPC names a call by its method, not by protocol and number: the
 //! function's name (`bare`, the default), or `namespace.Protocol/function`
-//! (`qualified`), as `@framing`'s `method_names` says. [`check`] refuses
+//! (`qualified`), as `@envelope`'s `method_names` says. [`check`] refuses
 //! bare names that would collide on one connection.
 //!
-//! Every generator numbers protocols the same way, here: under `comline@1`
+//! Every generator numbers protocols the same way, here: under `comline.handshake@1`
 //! a protocol's number is its position among the package's protocols, in
 //! the order the request lists the schemas. Both ends were generated from
 //! the same IR, which the handshake checks with [`connection_ir_hash`], so
-//! they agree. A protocol that needs the package's facts (`datagram@3`,
-//! which calls by wire number, or `comline@2`) carries its wire number
+//! they agree. A protocol that needs the package's facts (`comline.call@3`,
+//! which calls by wire number, or `comline.handshake@2`) carries its wire number
 //! instead: see [`crate::facts::addressing`].
 //!
 //! **Only the package's own protocols.** A dependency's protocols have their
@@ -42,12 +42,12 @@
 //! ([`reached`]), so the package connection leaves them out: they're
 //! generated as types, but never addressed, checked or served on it.
 
-use crate::protocol::{EncodingMapping, GenerateRequest, Packages};
+use crate::protocol::{WireMapping, GenerateRequest, Packages};
 use std::collections::BTreeMap;
 
-use comline_core::encodings::{official, EncodingKind};
+use comline_core::wire::{official, WireKind};
 use comline_core::schema::idl::annotations::{
-    FramingValue, HandshakeValue, MethodNames, IMPLICIT_FRAMING,
+    EnvelopeValue, HandshakeValue, MethodNames, IMPLICIT_ENVELOPE,
 };
 use comline_core::schema::ir::frozen::schema_ir_hash;
 use comline_core::schema::ir::frozen::unit_items;
@@ -75,28 +75,28 @@ impl Provider {
     }
 }
 
-/// A protocol's framing: its `@framing` in either form, else `datagram@2`.
-/// Core has already written the package's `wire.framing`, or its own
-/// default (`datagram@3`), into every protocol without its own, unless it's
-/// `datagram@2`, what an absent one means
-/// ([`IMPLICIT_FRAMING`]), so this is the whole resolution.
-pub fn framing(parameters: &[FrozenUnit]) -> FramingValue {
-    FramingValue::of_protocol(parameters)
-        .or_else(|| FramingValue::named(IMPLICIT_FRAMING))
-        .expect("the default framing is a known one")
+/// A protocol's envelope: its `@envelope` in either form, else `comline.call@2`.
+/// Core has already written the package's `wire.envelope`, or its own
+/// default (`comline.call@3`), into every protocol without its own, unless it's
+/// `comline.call@2`, what an absent one means
+/// ([`IMPLICIT_ENVELOPE`]), so this is the whole resolution.
+pub fn envelope(parameters: &[FrozenUnit]) -> EnvelopeValue {
+    EnvelopeValue::of_protocol(parameters)
+        .or_else(|| EnvelopeValue::named(IMPLICIT_ENVELOPE))
+        .expect("the default envelope is a known one")
 }
 
-/// A protocol's framing by name, canonical: an official one in its
-/// canonical spelling (`jsonrpc`, `datagram@2`), a namespaced one as
-/// declared (`com.acme.lines@1`), else `datagram@2`. Unlike [`framing`],
-/// which only knows the official framings, this is every framing core lets
-/// through: what a generator looks up in the request's `encodings`.
-pub fn framing_name(parameters: &[FrozenUnit]) -> String {
-    if let Some(value) = FramingValue::of_protocol(parameters) {
+/// A protocol's envelope by name, canonical: an official one in its
+/// canonical spelling (`jsonrpc@1`, `comline.call@2`), a namespaced one as
+/// declared (`com.acme.lines@1`), else `comline.call@2`. Unlike [`envelope`],
+/// which only knows the official envelopes, this is every envelope core lets
+/// through: what a generator looks up in the request's `wire`.
+pub fn envelope_name(parameters: &[FrozenUnit]) -> String {
+    if let Some(value) = EnvelopeValue::of_protocol(parameters) {
         return value.name.to_string();
     }
     let written = parameters.iter().find_map(|p| match p {
-        FrozenUnit::Property { name, value } if name == "framing" => match value {
+        FrozenUnit::Property { name, value } if name == "envelope" => match value {
             ConfigValue::Str(s) | ConfigValue::Name(s) => Some(s.as_str()),
             ConfigValue::Dict(_) => match value.entry("name") {
                 Some(ConfigValue::Str(s)) => Some(s.as_str()),
@@ -107,18 +107,18 @@ pub fn framing_name(parameters: &[FrozenUnit]) -> String {
         _ => None,
     });
     written
-        .map(crate::encodings::canonical)
-        .unwrap_or_else(|| IMPLICIT_FRAMING.to_string())
+        .map(crate::wire::canonical)
+        .unwrap_or_else(|| IMPLICIT_ENVELOPE.to_string())
 }
 
-/// A protocol's handshake by name, canonical: `comline@1` (what an absent
-/// one means: core freezes `comline@2`, its default, in),
-/// `comline@2`, `none`, or a namespaced one as declared. Either form of
+/// A protocol's handshake by name, canonical: `comline.handshake@1` (what an absent
+/// one means: core freezes `comline.handshake@2`, its default, in),
+/// `comline.handshake@2`, `none`, or a namespaced one as declared. Either form of
 /// `@handshake`: the name, or a dictionary with its parameters.
 pub fn handshake_name(parameters: &[FrozenUnit]) -> String {
     match property(parameters, "handshake") {
-        Some(name) => crate::encodings::canonical(name),
-        None => crate::encodings::canonical(&HandshakeValue::of_protocol(parameters).name),
+        Some(name) => crate::wire::canonical(name),
+        None => crate::wire::canonical(&HandshakeValue::of_protocol(parameters).name),
     }
 }
 
@@ -126,19 +126,19 @@ pub fn handshake_name(parameters: &[FrozenUnit]) -> String {
 /// it: a parameter written as its default is the same as one left out.
 pub fn handshake_value(parameters: &[FrozenUnit]) -> HandshakeValue {
     match property(parameters, "handshake") {
-        Some(name) => HandshakeValue::named(&crate::encodings::canonical(name)),
+        Some(name) => HandshakeValue::named(&crate::wire::canonical(name)),
         None => {
             let mut value = HandshakeValue::of_protocol(parameters);
-            value.name = crate::encodings::canonical(&value.name);
+            value.name = crate::wire::canonical(&value.name);
             value
         }
     }
 }
 
 /// Whether a protocol with these parameters, in a package of `schemas`,
-/// runs on a connection: the client provides it, or its framing's frames go
+/// runs on a connection: the client provides it, or its envelope's frames go
 /// both ways and name the protocol, or they go both ways without naming it
-/// and some protocol on the framing is client-provided (see the module).
+/// and some protocol on the envelope is client-provided (see the module).
 pub fn on_connection(schemas: &[(String, Vec<FrozenUnit>)], parameters: &[FrozenUnit]) -> bool {
     on_connection_among(schemas, Packages::default(), parameters)
 }
@@ -154,10 +154,10 @@ pub fn on_connection_among(
     if Provider::of(parameters) != Provider::Server {
         return true;
     }
-    let name = framing_name(parameters);
-    // A framing with no official profile states no facts here: it's a
+    let name = envelope_name(parameters);
+    // An envelope with no official profile states no facts here: it's a
     // connection only for a protocol the client provides.
-    let Some(profile) = official::profile(EncodingKind::Framing, &name) else {
+    let Some(profile) = official::profile(WireKind::Envelope, &name) else {
         return false;
     };
     if profile.both_directions() != Some(true) {
@@ -166,9 +166,9 @@ pub fn on_connection_among(
     profile.names_protocol() == Some(true) || client_provided_on(schemas, packages, &name)
 }
 
-/// Whether any protocol the package reaches, in `schemas`, on the framing
+/// Whether any protocol the package reaches, in `schemas`, on the envelope
 /// `name` is client-provided, which puts all of them on a connection when the
-/// framing's frames don't name the protocol.
+/// envelope's frames don't name the protocol.
 fn client_provided_on(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
@@ -176,7 +176,7 @@ fn client_provided_on(
 ) -> bool {
     protocols(schemas).any(|(namespace, protocol, parameters, _)| {
         reached(packages, namespace, protocol)
-            && framing_name(parameters) == name
+            && envelope_name(parameters) == name
             && Provider::of(parameters) != Provider::Server
     })
 }
@@ -203,7 +203,7 @@ pub fn reached(packages: Packages<'_>, namespace: &str, _name: &str) -> bool {
     !is_dependency(packages, namespace)
 }
 
-/// Why a framing keeps a protocol that isn't client-provided off a
+/// Why an envelope keeps a protocol that isn't client-provided off a
 /// connection, as [`why_lockstep`] reads it. Each variant's text is the
 /// sentence to show the person who wrote the schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,40 +215,40 @@ pub enum Lockstep {
     /// connection only once some protocol on it is client-provided, and none
     /// is: every protocol on it is the server's, one call at a time.
     UnnamedServerProvided,
-    /// It's a framing of the package's own, so it states no facts here: a
+    /// It's an envelope of the package's own, so it states no facts here: a
     /// protocol on it runs on a connection only when it's client-provided.
     Unknown,
 }
 
-/// Why the framing `name` (any spelling) keeps its protocols off a connection
+/// Why the envelope `name` (any spelling) keeps its protocols off a connection
 /// unless the client provides them, for a note on one that has none; `None`
-/// for a framing that doesn't (frames both ways, naming the protocol:
-/// `datagram@2`, `datagram@3`), where a protocol is on a connection already.
+/// for an envelope that doesn't (frames both ways, naming the protocol:
+/// `comline.call@2`, `comline.call@3`), where a protocol is on a connection already.
 pub fn why_lockstep(name: &str) -> Option<Lockstep> {
-    let Some(profile) = official::profile(EncodingKind::Framing, name) else {
+    let Some(profile) = official::profile(WireKind::Envelope, name) else {
         return Some(Lockstep::Unknown);
     };
     match (profile.both_directions(), profile.names_protocol()) {
         (Some(true), Some(true)) => None,
         (Some(true), _) => Some(Lockstep::UnnamedServerProvided),
         (Some(false), _) => Some(Lockstep::OneDirection),
-        // An official framing's profile states `directions`; one that
-        // doesn't is no more known than a custom framing.
+        // An official envelope's profile states `directions`; one that
+        // doesn't is no more known than a custom envelope.
         (None, _) => Some(Lockstep::Unknown),
     }
 }
 
-/// A framing's name for a message, any spelling: an official one's title in
-/// the catalog (`JSON-RPC`, `datagram@2`), else its canonical name in
+/// An envelope's name for a message, any spelling: an official one's title in
+/// the catalog (`JSON-RPC`, `comline.call@2`), else its canonical name in
 /// backticks (`com.acme.lines@1`).
-pub fn framing_title(name: &str) -> String {
-    match official::title(EncodingKind::Framing, name) {
+pub fn envelope_title(name: &str) -> String {
+    match official::title(WireKind::Envelope, name) {
         Some(title) => title.to_string(),
-        None => format!("`{}`", crate::encodings::canonical(name)),
+        None => format!("`{}`", crate::wire::canonical(name)),
     }
 }
 
-/// The method a framing that names its calls calls `function` of `protocol` (declared in the
+/// The method an envelope that names its calls calls `function` of `protocol` (declared in the
 /// schema `namespace`) by: `send`, or `chat.Chat/send` when qualified.
 pub fn method_name(namespace: &str, protocol: &str, function: &str, names: MethodNames) -> String {
     match names {
@@ -264,31 +264,31 @@ pub fn method_name(namespace: &str, protocol: &str, function: &str, names: Metho
 
 /// Refuses protocols on one connection whose bare method names one side
 /// couldn't tell apart: two protocols the same side provides, both with a
-/// function of the same name, on a framing that names its calls.
+/// function of the same name, on an envelope that names its calls.
 ///
 /// A package's dependencies aren't known here, so only `std`'s protocols are
 /// left out; see [`check_in`].
 pub fn check(
     schemas: &[(String, Vec<FrozenUnit>)],
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Result<()> {
-    check_among(schemas, Packages::default(), encodings)
+    check_among(schemas, Packages::default(), wire)
 }
 
 /// [`check`] for the request: only the protocols its package
 /// [`reached`] take part, so a dependency's protocol that shares a function
 /// name with the package's own doesn't refuse it.
 pub fn check_in(req: &GenerateRequest) -> Result<()> {
-    check_among(&req.schemas, req.packages(), &req.encodings)
+    check_among(&req.schemas, req.packages(), &req.wire)
 }
 
 /// [`check`] for a package with these `packages`.
 pub fn check_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Result<()> {
-    let problems = bare_name_clashes_among(schemas, packages, encodings);
+    let problems = bare_name_clashes_among(schemas, packages, wire);
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
@@ -298,23 +298,23 @@ pub fn check_among(
 /// [`check`]'s problems, one sentence each.
 pub fn bare_name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Vec<String> {
-    bare_name_clashes_among(schemas, Packages::default(), encodings)
+    bare_name_clashes_among(schemas, Packages::default(), wire)
 }
 
 /// [`bare_name_clashes`] for the request, as [`check_in`] counts them.
 pub fn bare_name_clashes_in(req: &GenerateRequest) -> Vec<String> {
-    bare_name_clashes_among(&req.schemas, req.packages(), &req.encodings)
+    bare_name_clashes_among(&req.schemas, req.packages(), &req.wire)
 }
 
 /// [`bare_name_clashes`] for a package with these `packages`.
 pub fn bare_name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Vec<String> {
-    name_clashes_among(schemas, packages, encodings)
+    name_clashes_among(schemas, packages, wire)
         .iter()
         .map(NameClash::message)
         .collect()
@@ -332,8 +332,8 @@ pub struct NameClash {
     pub function: String,
     /// The side that provides both: `server` or `client`.
     pub side: &'static str,
-    /// The framing they share, canonical.
-    pub framing: String,
+    /// The envelope they share, canonical.
+    pub envelope: String,
 }
 
 impl NameClash {
@@ -344,12 +344,12 @@ impl NameClash {
             second: protocol,
             function,
             side,
-            framing,
+            envelope,
         } = self;
         format!(
             "protocols `{other}` and `{protocol}` both have a function `{function}`, and the {side} \
-             provides both on one `{framing}` connection, where bare method names can't tell them \
-             apart - use `@framing = {{ name = \"{framing}\", method_names = qualified }}` on either"
+             provides both on one `{envelope}` connection, where bare method names can't tell them \
+             apart - use `@envelope = {{ name = \"{envelope}\", method_names = qualified }}` on either"
         )
     }
 }
@@ -357,24 +357,24 @@ impl NameClash {
 /// [`bare_name_clashes`]' problems, each with the protocols it's between.
 pub fn name_clashes(
     schemas: &[(String, Vec<FrozenUnit>)],
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Vec<NameClash> {
-    name_clashes_among(schemas, Packages::default(), encodings)
+    name_clashes_among(schemas, Packages::default(), wire)
 }
 
 /// [`name_clashes`] for the request, as [`check_in`] counts them.
 pub fn name_clashes_in(req: &GenerateRequest) -> Vec<NameClash> {
-    name_clashes_among(&req.schemas, req.packages(), &req.encodings)
+    name_clashes_among(&req.schemas, req.packages(), &req.wire)
 }
 
 /// [`name_clashes`] for a package with these `packages`: a protocol it
 /// doesn't [`reach`](reached) is on none of its connections, so it clashes
-/// with nothing, and its client-provided `jsonrpc` protocol doesn't put the
+/// with nothing, and its client-provided `jsonrpc@1` protocol doesn't put the
 /// package's own on a connection.
 pub fn name_clashes_among(
     schemas: &[(String, Vec<FrozenUnit>)],
     packages: Packages<'_>,
-    encodings: &BTreeMap<String, EncodingMapping>,
+    wire: &BTreeMap<String, WireMapping>,
 ) -> Vec<NameClash> {
     let mut problems = Vec::new();
     // Each side looks a method up among the protocols it provides.
@@ -384,8 +384,8 @@ pub fn name_clashes_among(
     ] {
         let mut seen: Vec<(&str, String)> = Vec::new();
         for (namespace, name, parameters, functions) in protocols(schemas) {
-            let framing = framing_name(parameters);
-            let bare = crate::encodings::names_calls(encodings, &framing)
+            let envelope = envelope_name(parameters);
+            let bare = crate::wire::names_calls(wire, &envelope)
                 && MethodNames::of_protocol(parameters) == MethodNames::Bare;
             if !bare
                 || !reached(packages, namespace, name)
@@ -405,7 +405,7 @@ pub fn name_clashes_among(
                         second: protocol.clone(),
                         function: function.to_string(),
                         side,
-                        framing: framing.clone(),
+                        envelope: envelope.clone(),
                     }),
                     Some(_) => {}
                     None => seen.push((function, protocol.clone())),
@@ -434,9 +434,9 @@ pub struct Provided {
 /// `serve` / `connect` from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageConnection {
-    /// Canonical: `datagram@2`, `jsonrpc`, or a namespaced framing.
-    pub framing: String,
-    /// Canonical: `comline@1`, `comline@2` or `none`.
+    /// Canonical: `comline.call@2`, `jsonrpc@1`, or a namespaced envelope.
+    pub envelope: String,
+    /// Canonical: `comline.handshake@1`, `comline.handshake@2` or `none`.
     pub handshake: String,
     /// The handshake with its parameters, which every protocol on the
     /// connection shares.
@@ -448,7 +448,7 @@ pub struct PackageConnection {
     pub client: Vec<Provided>,
 }
 
-/// The package's connection, when its protocols on one agree on a framing
+/// The package's connection, when its protocols on one agree on an envelope
 /// and a handshake. `Ok(None)` when no protocol is on a connection; `Err`,
 /// one sentence, when they disagree, since no single connection carries
 /// them.
@@ -493,19 +493,19 @@ pub fn package_connection_among(
     let Some((first_ns, first, first_parameters, _)) = on.first() else {
         return Ok(None);
     };
-    let framing_name = self::framing_name(first_parameters);
+    let envelope_name = self::envelope_name(first_parameters);
     let handshake_name = self::handshake_name(first_parameters);
     let handshake_value = self::handshake_value(first_parameters);
     for (namespace, name, parameters, _) in &on[1..] {
         let (f, h) = (
-            self::framing_name(parameters),
+            self::envelope_name(parameters),
             self::handshake_name(parameters),
         );
-        if f != framing_name {
+        if f != envelope_name {
             return Err(Disagreement {
                 protocol: format!("{namespace}::{name}"),
                 reason: format!(
-                    "`{first_ns}::{first}` is on a `{framing_name}` connection and `{namespace}::{name}` on a `{f}` \
+                    "`{first_ns}::{first}` is on a `{envelope_name}` connection and `{namespace}::{name}` on a `{f}` \
                      one, so there's no one connection to serve them on"
                 ),
             });
@@ -559,7 +559,7 @@ pub fn package_connection_among(
             .collect()
     };
     Ok(Some(PackageConnection {
-        framing: framing_name,
+        envelope: envelope_name,
         handshake: handshake_name,
         handshake_value,
         server: side([Provider::Server, Provider::Multiple]),
@@ -609,7 +609,7 @@ pub fn protocol_number(
         .and_then(|i| u16::try_from(i).ok())
 }
 
-/// The digest a connection's `comline@1` handshake checks: every schema in
+/// The digest a connection's `comline.handshake@1` handshake checks: every schema in
 /// `schemas`, in order, so both ends agree on all of them and on the
 /// numbers [`protocol_number`] gives their protocols.
 pub fn connection_ir_hash(schemas: &[(String, Vec<FrozenUnit>)]) -> u64 {
@@ -667,8 +667,8 @@ mod tests {
         assert_eq!(protocol_number(&schemas, "events", "Chat"), None);
     }
 
-    fn framing(f: &str) -> FrozenUnit {
-        property("framing", ConfigValue::Str(f.to_string()))
+    fn envelope(f: &str) -> FrozenUnit {
+        property("envelope", ConfigValue::Str(f.to_string()))
     }
 
     fn provider(p: &str) -> FrozenUnit {
@@ -677,7 +677,7 @@ mod tests {
 
     fn qualified() -> FrozenUnit {
         property(
-            "framing",
+            "envelope",
             ConfigValue::Dict(vec![
                 ("name".to_string(), ConfigValue::Str("jsonrpc".to_string())),
                 (
@@ -716,18 +716,18 @@ mod tests {
     }
 
     #[test]
-    fn datagram2_by_default_or_a_client_provider_puts_a_protocol_on_a_connection() {
+    fn call2_by_default_or_a_client_provider_puts_a_protocol_on_a_connection() {
         let alone = |parameters: Vec<FrozenUnit>| {
             let schemas = vec![("app".to_string(), vec![protocol("P", parameters.clone())])];
             on_connection(&schemas, &parameters)
         };
         assert!(alone(vec![]));
         assert!(alone(vec![provider("Server")]));
-        assert!(alone(vec![framing("datagram@2")]));
-        assert!(!alone(vec![framing("datagram")]));
-        assert!(!alone(vec![framing("datagram@1")]));
-        assert!(!alone(vec![framing("jsonrpc")]));
-        assert!(alone(vec![provider("Client"), framing("jsonrpc")]));
+        assert!(alone(vec![envelope("comline.call@2")]));
+        assert!(!alone(vec![envelope("comline.call@1")]));
+        assert!(!alone(vec![envelope("comline.call@1")]));
+        assert!(!alone(vec![envelope("jsonrpc")]));
+        assert!(alone(vec![provider("Client"), envelope("jsonrpc")]));
         assert!(alone(vec![provider("Client"), qualified()]));
         assert!(alone(vec![provider("Multiple")]));
     }
@@ -751,13 +751,13 @@ mod tests {
             ),
             (
                 "legacy".to_string(),
-                vec![protocol("Old", vec![framing("datagram")])],
+                vec![protocol("Old", vec![envelope("comline.call@1")])],
             ),
         ];
         let c = package_connection(&schemas).unwrap().unwrap();
         assert_eq!(
-            (c.framing.as_str(), c.handshake.as_str()),
-            ("datagram@2", "comline@1")
+            (c.envelope.as_str(), c.handshake.as_str()),
+            ("comline.call@2", "comline.handshake@1")
         );
         let fields = |side: &[Provided]| side.iter().map(|p| p.field.clone()).collect::<Vec<_>>();
         // Two `Player`s on the server side: both prefixed; the lone one on
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(
             package_connection(&[(
                 "legacy".to_string(),
-                vec![protocol("Old", vec![framing("datagram")])]
+                vec![protocol("Old", vec![envelope("comline.call@1")])]
             )]),
             Ok(None)
         );
@@ -786,7 +786,7 @@ mod tests {
         )];
         let err = package_connection(&schemas).unwrap_err();
         assert!(
-            err.contains("`app::A` runs the `comline@1` handshake and `app::B` the `none` one"),
+            err.contains("`app::A` runs the `comline.handshake@1` handshake and `app::B` the `none` one"),
             "{err}"
         );
 
@@ -794,33 +794,33 @@ mod tests {
             "app".to_string(),
             vec![
                 protocol("A", vec![]),
-                protocol("B", vec![provider("Client"), framing("jsonrpc")]),
+                protocol("B", vec![provider("Client"), envelope("jsonrpc")]),
             ],
         )];
         let err = package_connection(&schemas).unwrap_err();
         assert!(
-            err.contains("`datagram@2` connection and `app::B` on a `jsonrpc` one"),
+            err.contains("`comline.call@2` connection and `app::B` on a `jsonrpc@1` one"),
             "{err}"
         );
     }
 
     #[test]
     fn one_json_rpc_protocol_on_a_connection_takes_the_others_with_it() {
-        let chat = vec![framing("json-rpc")];
+        let chat = vec![envelope("json-rpc")];
         let schemas = |client: Vec<FrozenUnit>| {
             vec![
                 ("chat".to_string(), vec![protocol("Chat", chat.clone())]),
                 ("events".to_string(), vec![protocol("Events", client)]),
             ]
         };
-        assert!(!on_connection(&schemas(vec![framing("jsonrpc")]), &chat));
+        assert!(!on_connection(&schemas(vec![envelope("jsonrpc")]), &chat));
         assert!(on_connection(
             &schemas(vec![provider("Client"), qualified()]),
             &chat
         ));
-        // A datagram@2 connection doesn't take JSON-RPC protocols along.
+        // A comline.call@2 connection doesn't take JSON-RPC protocols along.
         assert!(!on_connection(
-            &schemas(vec![provider("Client"), framing("datagram@2")]),
+            &schemas(vec![provider("Client"), envelope("comline.call@2")]),
             &chat
         ));
     }
@@ -842,10 +842,10 @@ mod tests {
     }
 
     #[test]
-    fn bare_names_clash_on_any_framing_that_names_its_calls() {
+    fn bare_names_clash_on_any_envelope_that_names_its_calls() {
         let lines = "com.acme.lines@1";
         let on_lines = |name, functions: &[&str]| {
-            with_functions(name, vec![provider("Client"), framing(lines)], functions)
+            with_functions(name, vec![provider("Client"), envelope(lines)], functions)
         };
         let clash = vec![(
             "app".to_string(),
@@ -854,7 +854,7 @@ mod tests {
         let facts = |calls: &str| {
             BTreeMap::from([(
                 lines.to_string(),
-                EncodingMapping {
+                WireMapping {
                     calls: Some(calls.to_string()),
                     ..Default::default()
                 },
@@ -875,7 +875,7 @@ mod tests {
         let admin = |parameters| with_functions("Admin", parameters, &["send"]);
         let events = with_functions(
             "Events",
-            vec![provider("Client"), framing("jsonrpc")],
+            vec![provider("Client"), envelope("jsonrpc")],
             &["send"],
         );
 
@@ -883,8 +883,8 @@ mod tests {
         let clash = vec![(
             "app".to_string(),
             vec![
-                chat(vec![framing("jsonrpc")]),
-                admin(vec![framing("jsonrpc")]),
+                chat(vec![envelope("jsonrpc")]),
+                admin(vec![envelope("jsonrpc")]),
                 events.clone(),
             ],
         )];
@@ -905,7 +905,7 @@ mod tests {
         let fine = vec![(
             "app".to_string(),
             vec![
-                chat(vec![framing("jsonrpc")]),
+                chat(vec![envelope("jsonrpc")]),
                 admin(vec![qualified()]),
                 events.clone(),
             ],
@@ -916,8 +916,8 @@ mod tests {
         let lockstep = vec![(
             "app".to_string(),
             vec![
-                chat(vec![framing("jsonrpc")]),
-                admin(vec![framing("jsonrpc")]),
+                chat(vec![envelope("jsonrpc")]),
+                admin(vec![envelope("jsonrpc")]),
             ],
         )];
         assert!(check(&lockstep, &Default::default()).is_ok());
@@ -937,23 +937,23 @@ mod tests {
             )
         };
         let params = vec![dict(vec![
-            ("name", "comline@2"),
+            ("name", "comline.handshake@2"),
             ("newer_consumer", "refuse"),
         ])];
-        assert_eq!(handshake_name(&params), "comline@2");
+        assert_eq!(handshake_name(&params), "comline.handshake@2");
         assert_eq!(
             handshake_value(&params).param("newer_consumer"),
             Some("refuse")
         );
         assert_eq!(
-            handshake_name(&[dict(vec![("name", "comline@2")])]),
-            "comline@2"
+            handshake_name(&[dict(vec![("name", "comline.handshake@2")])]),
+            "comline.handshake@2"
         );
         assert_eq!(
-            handshake_name(&[property("handshake", ConfigValue::Str("comline@2".into()))]),
-            "comline@2"
+            handshake_name(&[property("handshake", ConfigValue::Str("comline.handshake@2".into()))]),
+            "comline.handshake@2"
         );
-        assert_eq!(handshake_name(&[]), "comline@1");
+        assert_eq!(handshake_name(&[]), "comline.handshake@1");
 
         // One connection, one set of parameters.
         let schemas = vec![(
@@ -961,13 +961,13 @@ mod tests {
             vec![
                 protocol(
                     "A",
-                    vec![framing("datagram@3"), dict(vec![("name", "comline@2")])],
+                    vec![envelope("comline.call@3"), dict(vec![("name", "comline.handshake@2")])],
                 ),
                 protocol(
                     "B",
                     vec![
-                        framing("datagram@3"),
-                        dict(vec![("name", "comline@2"), ("scope", "package")]),
+                        envelope("comline.call@3"),
+                        dict(vec![("name", "comline.handshake@2"), ("scope", "package")]),
                     ],
                 ),
             ],
@@ -995,53 +995,53 @@ mod tests {
         assert!(!reached(Packages::named(&dependencies), "localdeps/greeting", "Foo"));
     }
 
-    /// A dependency's protocol on a framing of its own, or with other
+    /// A dependency's protocol on an envelope of its own, or with other
     /// parameters, doesn't stop the package having a connection, or put a
     /// client-provided protocol's neighbours on one.
     #[test]
     fn a_dependencys_protocol_is_not_on_the_package_connection() {
         let schemas = vec![
-            ("api".to_string(), vec![protocol("Chat", vec![framing("datagram@3")])]),
+            ("api".to_string(), vec![protocol("Chat", vec![envelope("comline.call@3")])]),
             (
                 "localdeps/greeting".to_string(),
                 vec![
-                    protocol("Foo", vec![framing("datagram@2")]),
-                    protocol("Bar", vec![framing("jsonrpc@1"), provider("Client")]),
+                    protocol("Foo", vec![envelope("comline.call@2")]),
+                    protocol("Bar", vec![envelope("jsonrpc@1"), provider("Client")]),
                 ],
             ),
         ];
         let dependencies = vec!["localdeps".to_string()];
-        // Counted, the framings disagree.
+        // Counted, the envelopes disagree.
         let err = package_connection(&schemas).unwrap_err();
         assert!(err.contains("`localdeps/greeting::Foo`"), "{err}");
         // Left out, `Chat` is on its own connection.
         let connection = package_connection_among(&schemas, Packages::named(&dependencies)).unwrap().unwrap();
-        assert_eq!(connection.framing, "datagram@3");
+        assert_eq!(connection.envelope, "comline.call@3");
         let served: Vec<_> = connection.server.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(served, ["Chat"]);
         assert!(connection.client.is_empty());
         // A dependency's client-provided protocol on `jsonrpc@1` doesn't put
         // the package's own on a connection.
-        let own = vec![framing("jsonrpc@1")];
+        let own = vec![envelope("jsonrpc@1")];
         let schemas = vec![
             ("api".to_string(), vec![protocol("Own", own.clone())]),
             (
                 "localdeps/greeting".to_string(),
-                vec![protocol("Bar", vec![framing("jsonrpc@1"), provider("Client")])],
+                vec![protocol("Bar", vec![envelope("jsonrpc@1"), provider("Client")])],
             ),
         ];
         assert!(on_connection(&schemas, &own));
         assert!(!on_connection_among(&schemas, Packages::named(&dependencies), &own));
     }
 
-    /// A dependency's `jsonrpc` protocol with a function the package's own has
+    /// A dependency's `jsonrpc@1` protocol with a function the package's own has
     /// isn't a clash: it's on none of the package's connections. Two of the
     /// package's own still are.
     #[test]
     fn a_dependencys_function_names_are_not_bare_name_clashes() {
         let dependencies = vec!["localdeps".to_string()];
-        let jsonrpc = || vec![framing("jsonrpc")];
-        let client = || vec![provider("Client"), framing("jsonrpc")];
+        let jsonrpc = || vec![envelope("jsonrpc")];
+        let client = || vec![provider("Client"), envelope("jsonrpc")];
         let own = |units| ("api".to_string(), units);
         let theirs = |units| ("localdeps/greeting".to_string(), units);
         let none = BTreeMap::new();
@@ -1096,29 +1096,29 @@ mod tests {
     }
 
     #[test]
-    fn datagram3_puts_a_protocol_on_a_connection() {
-        let parameters = vec![framing("datagram@3")];
+    fn call3_puts_a_protocol_on_a_connection() {
+        let parameters = vec![envelope("comline.call@3")];
         let schemas = vec![("app".to_string(), vec![protocol("P", parameters.clone())])];
         assert!(on_connection(&schemas, &parameters));
     }
 
-    /// What each official framing's facts decide, one protocol on it alone:
+    /// What each official envelope's facts decide, one protocol on it alone:
     /// `directions` and `protocol` read from core's profiles.
     #[test]
-    fn the_official_framings_are_judged_by_their_facts() {
-        let alone = |framing_name: &str, provider_name: Option<&str>| {
-            let mut parameters = vec![framing(framing_name)];
+    fn the_official_envelopes_are_judged_by_their_facts() {
+        let alone = |envelope_name: &str, provider_name: Option<&str>| {
+            let mut parameters = vec![envelope(envelope_name)];
             parameters.extend(provider_name.map(provider));
             let schemas = vec![("app".to_string(), vec![protocol("P", parameters.clone())])];
             on_connection(&schemas, &parameters)
         };
         // Both ways and named: a connection by default.
-        assert!(alone("datagram@2", None));
-        assert!(alone("datagram@3", None));
+        assert!(alone("comline.call@2", None));
+        assert!(alone("comline.call@3", None));
         // One way: only a client-provided protocol (which core would refuse).
-        assert!(!alone("datagram@1", None));
-        assert!(!alone("datagram", None));
-        assert!(alone("datagram@1", Some("Client")));
+        assert!(!alone("comline.call@1", None));
+        assert!(!alone("comline.call@1", None));
+        assert!(alone("comline.call@1", Some("Client")));
         // Both ways, unnamed: only when some protocol on it is client-provided.
         assert!(!alone("jsonrpc@1", None));
         assert!(!alone("json-rpc", None));
@@ -1128,51 +1128,51 @@ mod tests {
 
     /// Frames that go both ways without naming the protocol look the same for
     /// every protocol, so one client-provided protocol takes the rest of its
-    /// framing along, and no other framing's.
+    /// envelope along, and no other envelope's.
     #[test]
-    fn an_unnamed_framing_shares_its_connection_by_facts() {
+    fn an_unnamed_envelope_shares_its_connection_by_facts() {
         let on = |name: &str, others: Vec<FrozenUnit>| {
             let schemas = vec![
-                ("a".to_string(), vec![protocol("A", vec![framing(name)])]),
+                ("a".to_string(), vec![protocol("A", vec![envelope(name)])]),
                 ("b".to_string(), vec![protocol("B", others)]),
             ];
-            on_connection(&schemas, &[framing(name)])
+            on_connection(&schemas, &[envelope(name)])
         };
         assert!(on(
             "jsonrpc@1",
-            vec![framing("json-rpc"), provider("Client")]
+            vec![envelope("json-rpc"), provider("Client")]
         ));
-        assert!(!on("jsonrpc@1", vec![framing("json-rpc")]));
+        assert!(!on("jsonrpc@1", vec![envelope("json-rpc")]));
         // One way, so nothing is shared.
         assert!(!on(
-            "datagram@1",
-            vec![framing("datagram"), provider("Client")]
+            "comline.call@1",
+            vec![envelope("comline.call@1"), provider("Client")]
         ));
-        // Another framing's client-provided protocol doesn't spread here.
+        // Another envelope's client-provided protocol doesn't spread here.
         assert!(!on(
             "jsonrpc@1",
-            vec![framing("datagram@3"), provider("Client")]
+            vec![envelope("comline.call@3"), provider("Client")]
         ));
     }
 
-    /// A framing of a package's own states no facts here, so it behaves as it
+    /// An envelope of a package's own states no facts here, so it behaves as it
     /// did before they were read: its protocol is on a connection when it's
     /// client-provided, and nothing spreads to another protocol on it.
     #[test]
-    fn a_custom_framing_is_on_a_connection_only_for_a_client_provider() {
+    fn a_custom_envelope_is_on_a_connection_only_for_a_client_provider() {
         let lines = "com.acme.lines@1";
         let alone = |parameters: Vec<FrozenUnit>| {
             let schemas = vec![("app".to_string(), vec![protocol("P", parameters.clone())])];
             on_connection(&schemas, &parameters)
         };
-        assert!(!alone(vec![framing(lines)]));
-        assert!(!alone(vec![framing(lines), provider("Server")]));
-        assert!(alone(vec![framing(lines), provider("Client")]));
-        assert!(alone(vec![framing(lines), provider("Multiple")]));
+        assert!(!alone(vec![envelope(lines)]));
+        assert!(!alone(vec![envelope(lines), provider("Server")]));
+        assert!(alone(vec![envelope(lines), provider("Client")]));
+        assert!(alone(vec![envelope(lines), provider("Multiple")]));
 
-        // Two on one custom framing, one client-provided: only that one.
-        let served = vec![framing(lines)];
-        let dialled = vec![framing(lines), provider("Client")];
+        // Two on one custom envelope, one client-provided: only that one.
+        let served = vec![envelope(lines)];
+        let dialled = vec![envelope(lines), provider("Client")];
         let schemas = vec![(
             "app".to_string(),
             vec![
@@ -1187,13 +1187,13 @@ mod tests {
         // `Served` stays the lockstep server's: not on the connection.
         assert_eq!(fields(&c.server), Vec::<String>::new());
         assert_eq!(fields(&c.client), ["dialled"]);
-        assert_eq!(c.framing, lines);
+        assert_eq!(c.envelope, lines);
     }
 
     #[test]
-    fn why_a_framing_is_lockstep_is_read_from_its_facts() {
-        assert_eq!(why_lockstep("datagram@1"), Some(Lockstep::OneDirection));
-        assert_eq!(why_lockstep("datagram"), Some(Lockstep::OneDirection));
+    fn why_a_envelope_is_lockstep_is_read_from_its_facts() {
+        assert_eq!(why_lockstep("comline.call@1"), Some(Lockstep::OneDirection));
+        assert_eq!(why_lockstep("comline.call@1"), Some(Lockstep::OneDirection));
         assert_eq!(
             why_lockstep("jsonrpc@1"),
             Some(Lockstep::UnnamedServerProvided)
@@ -1202,17 +1202,17 @@ mod tests {
             why_lockstep("json-rpc"),
             Some(Lockstep::UnnamedServerProvided)
         );
-        assert_eq!(why_lockstep("datagram@2"), None);
-        assert_eq!(why_lockstep("datagram@3"), None);
+        assert_eq!(why_lockstep("comline.call@2"), None);
+        assert_eq!(why_lockstep("comline.call@3"), None);
         assert_eq!(why_lockstep("com.acme.lines@1"), Some(Lockstep::Unknown));
     }
 
     #[test]
-    fn a_framing_is_named_by_its_title_or_its_name_in_backticks() {
-        assert_eq!(framing_title("jsonrpc@1"), "JSON-RPC");
-        assert_eq!(framing_title("json-rpc"), "JSON-RPC");
-        assert_eq!(framing_title("datagram@3"), "datagram@3");
-        assert_eq!(framing_title("com.acme.lines@1"), "`com.acme.lines@1`");
+    fn a_envelope_is_named_by_its_title_or_its_name_in_backticks() {
+        assert_eq!(envelope_title("jsonrpc@1"), "JSON-RPC");
+        assert_eq!(envelope_title("json-rpc"), "JSON-RPC");
+        assert_eq!(envelope_title("comline.call@3"), "comline.call@3");
+        assert_eq!(envelope_title("com.acme.lines@1"), "`com.acme.lines@1`");
     }
 
     #[test]
