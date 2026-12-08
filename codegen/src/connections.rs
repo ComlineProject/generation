@@ -1246,7 +1246,7 @@ mod tests {
         assert!(on(&both, &unnamed, &served));
         assert_eq!(why_lockstep(lines, &unnamed), Some(Lockstep::UnnamedServerProvided));
 
-        // One way: as `datagram@1`, never for the server's.
+        // One way: as `comline.call@1`, never for the server's.
         let one = declared_envelope("one", "named");
         assert!(!on(&both, &one, &served));
         assert!(on(&both, &one, &dialled));

@@ -54,7 +54,7 @@ fn a_package_using_only_a_dependencys_types_needs_no_facts_and_has_no_connection
     assert!(req.facts.is_none());
     facts::check(&req).unwrap();
     assert_eq!(connections::package_connection_among(&req.schemas, req.packages(), &req.wire).unwrap(), None);
-    assert_eq!(facts::handshake2_connection(&req).unwrap(), None);
+    assert_eq!(facts::per_protocol_connection(&req).unwrap(), None);
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn a_dependencys_protocol_is_not_addressed_beside_the_packages_own() {
     assert_eq!(numbered, ["api::Chat"]);
     facts::check(&req).unwrap();
 
-    let connection = facts::handshake2_connection(&req).unwrap().unwrap();
+    let connection = facts::per_protocol_connection(&req).unwrap().unwrap();
     let served: Vec<_> = connection.server.iter().map(|p| format!("{}::{}", p.namespace, p.name)).collect();
     assert_eq!(served, ["api::Chat"]);
     let (_, hello) = facts::hello(&req, &connection).unwrap();

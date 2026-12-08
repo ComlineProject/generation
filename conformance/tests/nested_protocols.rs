@@ -46,7 +46,7 @@ fn a_nested_protocol_finds_its_facts() {
     let req = request(&nested_protocol());
     facts::check(&req).unwrap();
 
-    let connection = facts::handshake2_connection(&req).unwrap().unwrap();
+    let connection = facts::per_protocol_connection(&req).unwrap().unwrap();
     let (_, hello) = facts::hello(&req, &connection).unwrap();
     let hello: Vec<_> = hello.iter().map(|p| (p.namespace.as_str(), p.name.as_str(), p.number)).collect();
     assert_eq!(hello, [("chat/admin", "Admin", 0)]);

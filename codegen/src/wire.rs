@@ -38,6 +38,9 @@ pub type WireEntries = BTreeMap<String, WireMapping>;
 pub const CALLS: &str = "calls";
 pub const DIRECTIONS: &str = "directions";
 pub const PROTOCOL: &str = "protocol";
+/// A handshake's fact: how it compares the two ends' schemas, `whole_schema`
+/// (`comline.handshake@1`) or `per_protocol` (`comline.handshake@2`).
+pub const SCHEMA_COMPARISON: &str = "schema_comparison";
 
 const KINDS: [WireKind; 3] = [
     WireKind::Format,
@@ -269,6 +272,26 @@ fn declared_mapping<'a>(wire: &'a WireEntries, kind: WireKind, name: &str) -> Op
 /// encodes with JSON whatever the package's format is.
 pub fn writes_json(wire: &WireEntries, name: &str) -> bool {
     grammar(wire, WireKind::Envelope, name).as_deref() == Some("json")
+}
+
+/// Whether the handshake `name` compares schemas per protocol
+/// (`schema_comparison = per_protocol`): each end lists the protocols it
+/// provides and calls, and the connection carries the ones both accept. Such
+/// a handshake needs the package's facts, checks each call against what it
+/// agreed, and is built by generated code from the protocols provided and
+/// called.
+pub fn compares_per_protocol(wire: &WireEntries, name: &str) -> bool {
+    fact(wire, WireKind::Handshake, name, SCHEMA_COMPARISON).as_deref() == Some("per_protocol")
+}
+
+/// The format a connection on the envelope `name` encodes with: one writing
+/// the envelope's grammar (JSON for `jsonrpc@1`), or the package's
+/// `wire_format` for an envelope that writes none.
+pub fn connection_format(wire: &WireEntries, wire_format: &str, name: &str) -> String {
+    match grammar(wire, WireKind::Envelope, name) {
+        Some(grammar) => format_writing(wire, &grammar).unwrap_or_else(|| canonical(wire_format)),
+        None => canonical(wire_format),
+    }
 }
 
 /// Whether the envelope `name` calls by a method's name.
@@ -555,7 +578,7 @@ mod tests {
     }
 
     #[test]
-    fn a_declared_encodings_facts_are_read_from_its_mapping() {
+    fn a_declared_wire_entrys_facts_are_read_from_its_mapping() {
         let lines = declared_with(
             "com.acme.lines@1",
             WireKind::Envelope,
@@ -579,6 +602,38 @@ mod tests {
         )]);
         assert!(names_calls(&legacy, "com.acme.lines@1"));
         assert_eq!(fact(&legacy, WireKind::Envelope, "com.acme.lines@1", PROTOCOL), None);
+    }
+
+    #[test]
+    fn whether_a_handshake_compares_per_protocol_is_its_profiles_fact() {
+        let official = official_for("rust");
+        assert!(compares_per_protocol(&official, "comline.handshake@2"));
+        assert!(!compares_per_protocol(&official, "comline.handshake@1"));
+        assert!(!compares_per_protocol(&official, "none"));
+
+        // A declared handshake is judged by its frozen facts, as an official one is.
+        let hello = declared_with("com.acme.hello@1", WireKind::Handshake, None, &[(SCHEMA_COMPARISON, "per_protocol")]);
+        let greet = declared_with("com.acme.greet@1", WireKind::Handshake, None, &[(SCHEMA_COMPARISON, "whole_schema")]);
+        let resolved = resolve("rust", &[], &[hello, greet], &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert!(compares_per_protocol(&resolved, "com.acme.hello@1"));
+        assert!(!compares_per_protocol(&resolved, "com.acme.greet@1"));
+
+        // And so is whether a protocol running it needs the package's facts.
+        let running = |handshake: &str| {
+            vec![
+                FrozenUnit::Property { name: "envelope".into(), value: ConfigValue::Str("comline.call@2".into()) },
+                FrozenUnit::Property { name: "handshake".into(), value: ConfigValue::Str(handshake.into()) },
+            ]
+        };
+        assert!(crate::facts::needed_by(&resolved, &running("com.acme.hello@1")));
+        assert!(!crate::facts::needed_by(&resolved, &running("com.acme.greet@1")));
+    }
+
+    #[test]
+    fn a_connections_format_writes_its_envelopes_grammar() {
+        let official = official_for("rust");
+        assert_eq!(connection_format(&official, "comline.packed@1", "comline.call@2"), "comline.packed@1");
+        assert_eq!(connection_format(&official, "comline.packed@1", "jsonrpc"), "json@1");
     }
 
     #[test]
