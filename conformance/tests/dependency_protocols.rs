@@ -53,7 +53,7 @@ fn a_package_using_only_a_dependencys_types_needs_no_facts_and_has_no_connection
     assert!(!facts::needed_in(&req));
     assert!(req.facts.is_none());
     facts::check(&req).unwrap();
-    assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
+    assert_eq!(connections::package_connection_among(&req.schemas, req.packages(), &req.wire).unwrap(), None);
     assert_eq!(facts::handshake2_connection(&req).unwrap(), None);
 }
 

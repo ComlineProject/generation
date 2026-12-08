@@ -143,7 +143,7 @@ fn async_unused(request: &GenerateRequest) -> Option<Diagnostic> {
 
     let lockstep: Vec<String> = envelopes_in_use(request)
         .iter()
-        .filter_map(|envelope| lockstep_description(envelope))
+        .filter_map(|envelope| lockstep_description(envelope, &request.wire))
         .collect();
 
     let why = if lockstep.is_empty() {
@@ -180,8 +180,8 @@ fn envelopes_in_use(request: &GenerateRequest) -> BTreeSet<String> {
 /// title, and why its protocols stay off one unless the client provides
 /// them. `None` for an envelope that has no such reason (its frames go both
 /// ways and name the protocol), where a protocol is on a connection already.
-fn lockstep_description(envelope: &str) -> Option<String> {
-    let reason = match connections::why_lockstep(envelope)? {
+fn lockstep_description(envelope: &str, wire: &crate::wire::WireEntries) -> Option<String> {
+    let reason = match connections::why_lockstep(envelope, wire)? {
         connections::Lockstep::OneDirection => {
             "its frames go one way, so the server can't call the client"
         }
@@ -207,7 +207,7 @@ fn package_connection(
     request: &GenerateRequest,
     connections_doc: Option<&str>,
 ) -> Option<Diagnostic> {
-    match connections::package_connection_among(&request.schemas, request.packages()) {
+    match connections::package_connection_among(&request.schemas, request.packages(), &request.wire) {
         Err(disagreement) => Some(
             Diagnostic::new(
                 NO_PACKAGE_CONNECTION,
@@ -241,7 +241,7 @@ fn no_connection_protocols(
     // one with no such reason (not expected here) is just its title.
     let envelopes: Vec<String> = envelopes
         .iter()
-        .map(|f| lockstep_description(f).unwrap_or_else(|| connections::envelope_title(f)))
+        .map(|f| lockstep_description(f, &request.wire).unwrap_or_else(|| connections::envelope_title(f)))
         .collect();
 
     let page = connections_doc

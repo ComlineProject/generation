@@ -19,7 +19,7 @@ use crate::connections::{self, PackageConnection, Provider};
 use crate::protocol::{WireMapping, GenerateRequest, Packages};
 
 // External Uses
-use comline_core::wire::{official, WireKind};
+use comline_core::wire::WireKind;
 use comline_core::schema::idl::annotations::{HandshakeValue, FORMAT_JSON};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::schema::ir::frozen::unit_items;
@@ -82,11 +82,8 @@ pub struct WireEntryFacts {
 /// Whether the envelope `name` addresses calls by wire numbers
 /// (`calls = by_id`): `comline.call@3`, or a declared envelope stating it.
 pub fn calls_by_id(wire: &BTreeMap<String, WireMapping>, name: &str) -> bool {
-    let calls = match official::profile(WireKind::Envelope, name) {
-        Some(profile) => profile.stated("calls"),
-        None => wire.get(name).and_then(|mapping| mapping.calls.clone()),
-    };
-    calls.as_deref() == Some("by_id")
+    crate::wire::fact(wire, WireKind::Envelope, name, crate::wire::CALLS).as_deref()
+        == Some("by_id")
 }
 
 /// Whether a protocol with these parameters needs facts: its envelope calls
@@ -302,7 +299,7 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
             problems.push(e.to_string());
             continue;
         }
-        let on = connections::on_connection_among(&req.schemas, req.packages(), parameters);
+        let on = connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters);
         if connections::handshake_name(parameters) == HANDSHAKE_2 && !on {
             problems.push(format!(
                 "protocol `{namespace}::{name}` runs `comline.handshake@2` off a connection (`{}`), which isn't supported: \
@@ -327,12 +324,12 @@ pub fn handshake2_connection(req: &GenerateRequest) -> Result<Option<PackageConn
     let runs = connections::protocols(&req.schemas).any(|(namespace, name, parameters, _)| {
         connections::reached(req.packages(), namespace, name)
             && connections::handshake_name(parameters) == HANDSHAKE_2
-            && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            && connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
     });
     if !runs {
         return Ok(None);
     }
-    match connections::package_connection_among(&req.schemas, req.packages()).map_err(|d| d.reason) {
+    match connections::package_connection_among(&req.schemas, req.packages(), &req.wire).map_err(|d| d.reason) {
         Ok(Some(c)) if c.handshake == HANDSHAKE_2 => Ok(Some(c)),
         Ok(_) => Ok(None),
         Err(why) => bail!("`comline.handshake@2` runs one handshake per connection, and {why}"),
@@ -371,7 +368,7 @@ pub fn handshake2_params(req: &GenerateRequest) -> Handshake2Params {
         .find(|(namespace, name, parameters, _)| {
             connections::reached(req.packages(), namespace, name)
                 && connections::handshake_name(parameters) == HANDSHAKE_2
-                && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+                && connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
         })
         .map(|(_, _, parameters, _)| HandshakeValue::of_protocol(parameters))
         .unwrap_or_else(|| HandshakeValue::named(HANDSHAKE_2));
@@ -455,7 +452,7 @@ pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(V
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
         if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            || !connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
         {
             continue;
         }
@@ -686,7 +683,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
         if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            || !connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
         {
             continue;
         }
@@ -1022,7 +1019,7 @@ mod tests {
     fn the_package_connection_carries_the_packages_protocols_only() {
         let mut req = request(&[]);
         assert_eq!(handshake2_connection(&req).unwrap(), None);
-        assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
+        assert_eq!(connections::package_connection_among(&req.schemas, req.packages(), &req.wire).unwrap(), None);
 
         req = request(&["Chat"]);
         req.facts = Some(facts_of(&["Chat"]));

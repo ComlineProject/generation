@@ -393,6 +393,18 @@ pub struct WireMapping {
     /// How an envelope's frames say what they call (`by_name`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calls: Option<String>,
+    /// Whether it's a format, an envelope or a handshake, as its declaration
+    /// says. `None` for a consumer's override of something nothing declares,
+    /// and from a sender that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<comline_core::wire::WireKind>,
+    /// Every fact its profile states, by name (`calls = by_name`,
+    /// `protocol = named`), as its declaration froze them: what a generator
+    /// asks of any wire entry, official or not ([`crate::wire::fact`]).
+    /// Empty from a sender that predates it, which still sends `grammar` and
+    /// `calls`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facts: BTreeMap<String, String>,
 }
 
 /// What a generator answers.
