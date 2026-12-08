@@ -693,6 +693,14 @@ pub struct Overrides<'a> {
     pub validate_on_decode: Option<&'a str>,
     /// `--dependencies`: `inline` or `link`.
     pub dependencies: Option<&'a str>,
+    /// Overrides a target's `flatten`. No flag sets it: it's how
+    /// `comline generation` writes a linked dependency's crate straight into
+    /// the directory it chose for it.
+    pub flatten: Option<bool>,
+    /// Overrides `package_versions`. No flag sets it: a linked dependency's
+    /// crate is generated from its working tree, the version the package
+    /// resolved it at.
+    pub package_versions: Option<VersionSpec>,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
@@ -884,7 +892,9 @@ pub fn resolve(
         || ov.mode.is_some()
         || ov.external_std.is_some()
         || ov.validate_on_decode.is_some()
-        || ov.dependencies.is_some();
+        || ov.dependencies.is_some()
+        || ov.flatten.is_some()
+        || ov.package_versions.is_some();
     if field_override && selected.len() > 1 && ov.target.is_none() {
         return Err(miette!(
             "`--out` / `--layout` / `--mode` / `--external-std` / `--validate-on-decode` / \
@@ -1031,9 +1041,11 @@ pub fn resolve(
             )
         })?;
 
-        let versions = t
+        let versions = ov
             .package_versions
             .clone()
+            .filter(|_| apply_flag)
+            .or_else(|| t.package_versions.clone())
             .or_else(|| cfg.generate.package_versions.clone())
             .unwrap_or_default();
 
@@ -1062,7 +1074,7 @@ pub fn resolve(
             layout,
             mode,
             versions,
-            flatten: t.flatten,
+            flatten: ov.flatten.filter(|_| apply_flag).unwrap_or(t.flatten),
             external_std,
             link_dependencies: dependencies == "link",
             dependency_packages,
@@ -1512,6 +1524,27 @@ mod tests {
         let ov = Overrides { dependencies: Some("link"), ..Default::default() };
         let resolved = resolve(&cfg, &rust(), Path::new("/x"), &ov).unwrap();
         assert!(resolved[0].link_dependencies);
+    }
+
+    #[test]
+    fn a_linked_dependencys_generation_overrides_flatten_and_versions() {
+        let cfg = parse(
+            "[generate]\npackage_versions = \"all\"\n\n\
+             [[generate.target]]\nlanguage = \"rust\"\nmode = \"lib\"\n",
+        );
+        let ov = Overrides {
+            target: Some("rust"),
+            flatten: Some(true),
+            package_versions: Some(VersionSpec::Latest),
+            ..Default::default()
+        };
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &ov).unwrap();
+        assert!(resolved[0].flatten);
+        assert_eq!(resolved[0].versions, VersionSpec::Latest);
+
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap();
+        assert!(!resolved[0].flatten);
+        assert_eq!(resolved[0].versions, VersionSpec::All);
     }
 
     #[test]
