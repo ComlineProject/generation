@@ -262,6 +262,37 @@ pub struct GenerateRequest {
     /// sender that predates it. Empty from such a sender.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provenance: BTreeMap<String, Provenance>,
+    /// The dependencies referenced as their own package instead of inlined,
+    /// by the name the package gives them (`comline.toml`'s
+    /// `[generate] dependencies = "link"`). Their schemas stay in
+    /// [`schemas`](Self::schemas), for references to resolve against, but
+    /// aren't emitted: [`crate::linking::split`]. Only a generator that
+    /// supports [`crate::features::Feature::LinkedDependencies`] takes it.
+    /// Empty when every dependency is inlined, and from a sender that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub linked: BTreeMap<String, LinkedPackage>,
+}
+
+/// A dependency generated as its own package, which the generated code
+/// references and its manifest depends on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedPackage {
+    /// The package's name in its own manifest (a crate's `name`), which the
+    /// manifest entry names; the code refers to it by the dependency's name.
+    pub package: String,
+    /// Where the manifest finds it.
+    pub source: PackageSource,
+}
+
+/// Where a [`LinkedPackage`] is found, as a manifest entry says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageSource {
+    /// A directory, relative to the generated package's root.
+    Path(String),
+    /// A git repository at a revision.
+    Git { url: String, rev: String },
 }
 
 /// Which package a schema of a request came from (core's
@@ -324,6 +355,23 @@ impl<'a> Packages<'a> {
         namespace
             .split_once("::")
             .is_some_and(|(first, _)| self.dependencies.iter().any(|d| d == first))
+    }
+
+    /// The name the package gives the dependency the schema `namespace` (in
+    /// either spelling) is from; `None` for its own schemas and `std`'s.
+    pub fn dependency_of(&self, namespace: &str) -> Option<&'a str> {
+        let namespace = crate::facts::canonical_namespace(namespace);
+        if let Some(provenance) = self.provenance.and_then(|all| all.get(&namespace)) {
+            return match provenance {
+                Provenance::Dependency(name) => Some(name.as_str()),
+                _ => None,
+            };
+        }
+        let (first, _) = namespace.split_once("::")?;
+        self.dependencies
+            .iter()
+            .find(|d| *d == first && !crate::stdlib::is_std_namespace(d))
+            .map(String::as_str)
     }
 }
 
@@ -812,6 +860,13 @@ mod tests {
             facts: None,
             dependencies: vec!["localdeps".into()],
             provenance: Default::default(),
+            linked: BTreeMap::from([(
+                "localdeps".into(),
+                LinkedPackage {
+                    package: "localdeps".into(),
+                    source: PackageSource::Path("deps/localdeps".into()),
+                },
+            )]),
         }
     }
 
@@ -834,7 +889,7 @@ mod tests {
         files.push(GeneratedFile {
             path: "manifest".into(),
             contents: format!(
-                "{:?} {:?} {:?} {} {} {:?} {} {:?}",
+                "{:?} {:?} {:?} {} {} {:?} {} {:?} {:?}",
                 req.mode,
                 req.package,
                 req.target,
@@ -842,7 +897,8 @@ mod tests {
                 req.external_std,
                 req.validate_on_decode,
                 req.async_api,
-                req.wire
+                req.wire,
+                req.linked
             ),
         });
         Ok(files)
@@ -1073,6 +1129,7 @@ mod tests {
                 facts: None,
                 dependencies: vec![],
                 provenance: Default::default(),
+                linked: BTreeMap::new(),
                 ..r
             }
         );

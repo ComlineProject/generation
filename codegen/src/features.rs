@@ -56,6 +56,7 @@ pub enum Feature {
     NestedNamespaces,
     LibMode,
     ExternalStd,
+    LinkedDependencies,
     ValidateOnDecode,
     EnvelopeJsonRpc,
     HandshakeNone,
@@ -90,6 +91,7 @@ impl Feature {
         Feature::NestedNamespaces,
         Feature::LibMode,
         Feature::ExternalStd,
+        Feature::LinkedDependencies,
         Feature::ValidateOnDecode,
         Feature::EnvelopeJsonRpc,
         Feature::HandshakeNone,
@@ -124,6 +126,7 @@ impl Feature {
             Feature::NestedNamespaces => "nested-namespaces",
             Feature::LibMode => "lib-mode",
             Feature::ExternalStd => "external-std",
+            Feature::LinkedDependencies => "linked-dependencies",
             Feature::ValidateOnDecode => "validate-on-decode",
             Feature::EnvelopeJsonRpc => "envelope-jsonrpc",
             Feature::HandshakeNone => "handshake-none",
@@ -164,6 +167,7 @@ impl Feature {
             Feature::NestedNamespaces => "nested namespaces",
             Feature::LibMode => "`lib` mode",
             Feature::ExternalStd => "`external_std`",
+            Feature::LinkedDependencies => "linked dependencies",
             Feature::ValidateOnDecode => "`validate_on_decode`",
             Feature::EnvelopeJsonRpc => "JSON-RPC envelope",
             Feature::HandshakeNone => "no handshake",
@@ -202,6 +206,9 @@ impl Feature {
             Feature::NestedNamespaces => "schemas in subdirectories (`chat::admin`)",
             Feature::LibMode => "`--mode lib`: a buildable package, not bare source files",
             Feature::ExternalStd => "`[generate] external_std`: `std` referenced as its own package",
+            Feature::LinkedDependencies => {
+                "`[generate] dependencies = \"link\"`: each dependency referenced as its own package, not inlined"
+            }
             Feature::ValidateOnDecode => "`[generate] validate_on_decode`: decoding runs the checks",
             Feature::EnvelopeJsonRpc => "`@envelope = \"jsonrpc\"` (or as the package default)",
             Feature::HandshakeNone => "`@handshake = \"none\"` (or as the package default)",
@@ -361,6 +368,8 @@ pub fn support_at(table: SupportTable, feature: Feature, version: &LangVersion) 
 pub struct Options {
     pub mode: Option<Mode>,
     pub external_std: bool,
+    /// Whether any dependency is linked rather than inlined.
+    pub linked: bool,
     pub validate_on_decode: ValidateOnDecode,
     /// The package's `wire.format`, canonical; `None` is the default.
     pub wire_format: Option<String>,
@@ -374,6 +383,7 @@ impl Options {
         Options {
             mode: Some(req.mode),
             external_std: req.external_std,
+            linked: !req.linked.is_empty(),
             validate_on_decode: req.validate_on_decode,
             wire_format: Some(req.wire_format.clone()),
             async_api: req.async_api,
@@ -599,6 +609,12 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
         option(
             Feature::ExternalStd,
             "the generation request (`external_std`)",
+        );
+    }
+    if options.linked {
+        option(
+            Feature::LinkedDependencies,
+            "the generation request (`dependencies = \"link\"`)",
         );
     }
     // Only a schema with checks to run makes the option mean anything.

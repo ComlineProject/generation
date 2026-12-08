@@ -37,6 +37,7 @@ fn request(fx: &Fixture) -> GenerateRequest {
         facts: None,
         dependencies,
         provenance: Default::default(),
+        linked: Default::default(),
     };
     if facts::needed_in(&req) {
         req.facts = Some(comline_conformance::facts_for(&own, "comline.packed@1"));

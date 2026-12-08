@@ -15,6 +15,7 @@ pub mod doc_model;
 pub mod docs;
 pub mod wire;
 pub mod facts;
+pub mod linking;
 pub mod features;
 pub mod modules;
 pub mod naming;
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 
 use versions::{LangVersion, Versions};
 
-pub use protocol::{GenerateRequest, TargetLanguage};
+pub use protocol::{GenerateRequest, LinkedPackage, PackageSource, TargetLanguage};
 
 /// One file a generator wants written, relative to the target's output root.
 #[derive(Debug, Clone)]
@@ -382,6 +383,7 @@ mod tests {
             facts: None,
             dependencies: vec![],
             provenance: Default::default(),
+            linked: Default::default(),
         };
         assert!(req("1.81").at_least("1.81.0"));
         assert!(req("1.90.0").at_least("1.81.0"));

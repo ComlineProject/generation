@@ -51,6 +51,7 @@ out = "generated"
 layout = "{{language}}/{{namespace}}.{{ext}}"
 mode = "code"
 external_std = false
+dependencies = "inline"
 package_versions = "latest"
 validate_on_decode = { off = "checked by the gateway" }
 async = false
@@ -70,6 +71,8 @@ validate_on_decode = "collect"
 async = true
 wire = { "com.acme.lines@1" = "mine::Lines" }
 flatten = true
+dependencies = "link"
+dependency = { shared = { path = "../shared-rs" }, base = { package = "acme-base", git = "https://example.com/base", rev = "abc123" } }
 
 [doc]
 out = "docs/api"
@@ -174,6 +177,8 @@ fn the_schema_rejects_what_the_parser_or_resolver_rejects() {
         "[generate]\nmode = \"dylib\"\n",
         "[[generate.target]]\nmode = \"library\"\n",
         "[generate]\nvalidate_on_decode = \"always\"\n",
+        "[generate]\ndependencies = \"vendor\"\n",
+        "[[generate.target]]\ndependency = { shared = { path = \"x\", crate = \"y\" } }\n",
         // Off is a give-up with its reason, never bare.
         "[generate]\nvalidate_on_decode = \"off\"\n",
         "[generate]\nvalidate_on_decode = { off = \"\" }\n",

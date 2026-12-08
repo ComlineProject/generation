@@ -44,6 +44,9 @@ pub struct Fixture {
     /// The names the package gives its dependencies, whose schemas are among
     /// `schemas`, prefixed with them.
     pub dependencies: Vec<&'static str>,
+    /// Whether every dependency is linked as its own package rather than
+    /// inlined.
+    pub linked: bool,
 }
 
 impl Fixture {
@@ -58,6 +61,7 @@ impl Fixture {
             async_api: false,
             wire_format: None,
             dependencies: vec![],
+            linked: false,
         }
     }
 
@@ -73,6 +77,7 @@ impl Fixture {
             async_api: false,
             wire_format: None,
             dependencies: vec![],
+            linked: false,
         }
     }
 
@@ -98,6 +103,11 @@ impl Fixture {
 
     fn with_dependencies(mut self, dependencies: &[&'static str]) -> Self {
         self.dependencies = dependencies.to_vec();
+        self
+    }
+
+    fn with_linked_dependencies(mut self) -> Self {
+        self.linked = true;
         self
     }
 
@@ -156,6 +166,7 @@ pub fn corpus() -> Vec<Fixture> {
         // A dependency's schemas naming each other relative to the
         // dependency, as core writes them (generation#176).
         dependency_imports(),
+        linked_dependency(),
     ]
 }
 
@@ -1012,6 +1023,19 @@ pub fn dependency_imports() -> Fixture {
         ],
     )
     .with_dependencies(&["localdeps"])
+}
+
+/// [`dependency_imports`] with the dependency linked as its own package
+/// rather than inlined (`dependencies = "link"`), and a type of it named by
+/// its full path too. None of the dependency's schemas is emitted; each
+/// reference goes into its package, where they sit at the root (`geo`, not
+/// `localdeps/geo`), and the manifest depends on it.
+pub fn linked_dependency() -> Fixture {
+    let mut fixture = dependency_imports();
+    fixture.name = "linked_dependency";
+    let (_, api) = fixture.schemas.last_mut().expect("the package's own schema");
+    api.push(structure("Marker", vec![field("at", "localdeps::geo::Point", false)]));
+    fixture.in_lib_mode().with_linked_dependencies()
 }
 
 /// A package with no dependencies whose protocol is in a schema under a

@@ -39,6 +39,11 @@ pub const DEFAULT_LAYOUT: &str = "{{language}}/{{namespace}}.{{ext}}";
 pub const DEFAULT_MODE: &str = "code";
 /// The emit forms `mode` accepts.
 pub const MODES: [&str; 2] = ["code", "lib"];
+/// How dependencies are generated when nothing says: inlined.
+pub const DEFAULT_DEPENDENCIES: &str = "inline";
+/// The ways `dependencies` takes: inlined into the package's own output, or
+/// each linked as its own package.
+pub const DEPENDENCIES: [&str; 2] = ["inline", "link"];
 /// The wall-time limit for each call to an external `generator`, when its
 /// target sets no `timeout`.
 pub const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -247,6 +252,14 @@ pub struct Generate {
     /// knows how (today, Rust's) acts on it. Defaults on in `lib` mode, off in
     /// `code` mode.
     pub external_std: Option<bool>,
+    /// How the package's dependencies are generated: `inline` (the default:
+    /// their schemas become modules of the package's own output) or `link`
+    /// (each is its own package, which the output depends on: generated
+    /// under `deps/<package>/` next to it, unless the target's
+    /// `dependency.<name>` names one). Shared by every target unless
+    /// overridden. Only a generator that knows how (today, Rust's) links.
+    #[schemars(schema_with = "dependencies_schema", extend("default" = DEFAULT_DEPENDENCIES))]
+    pub dependencies: Option<String>,
     /// Whether decoding a value runs its `@validators` checks: `collect`
     /// (the default: fail with every failure) or `first` (fail with the
     /// first). Not running them is a give-up that carries its reason:
@@ -376,6 +389,19 @@ pub struct Target {
     /// Whether this target references `comline_std` as its own package.
     /// Overrides `[generate] external_std`.
     pub external_std: Option<bool>,
+    /// How this target generates the package's dependencies: `inline` or
+    /// `link`. Overrides `[generate] dependencies`.
+    // `default` only so the schema knows the key is optional: an
+    // `Option` is already `None` when left out.
+    #[serde(default)]
+    #[schemars(schema_with = "dependencies_schema")]
+    pub dependencies: Option<String>,
+    /// An existing package to link a dependency to, instead of generating
+    /// one, by the name config.idp gives the dependency:
+    /// `[generate.target.dependency.shared] path = "../shared-rs"`. Only
+    /// read when the target links its dependencies.
+    #[serde(default, rename = "dependency")]
+    pub dependency_packages: std::collections::BTreeMap<String, DependencyPackage>,
     /// Whether this target's decoding runs `@validators` checks: `collect`,
     /// `first`, or `{ off = "why" }`. Overrides `[generate]
     /// validate_on_decode`.
@@ -404,6 +430,75 @@ pub struct Target {
 /// `mode`: one of [`MODES`].
 fn mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "enum": MODES })
+}
+
+/// `dependencies`: one of [`DEPENDENCIES`].
+fn dependencies_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({ "type": "string", "enum": DEPENDENCIES })
+}
+
+/// A package a linked dependency is found in, rather than one generated for
+/// it: a directory, or a git repository at a revision.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyPackage {
+    /// The package's name in its own manifest (a crate's `name`). Default:
+    /// the dependency's name.
+    pub package: Option<String>,
+    /// Its directory, relative to `comline.toml`.
+    pub path: Option<String>,
+    /// Its git repository; needs `rev`.
+    pub git: Option<String>,
+    /// The revision of `git` to use.
+    pub rev: Option<String>,
+}
+
+/// Where a [`DependencyPackage`] is, checked: a directory (made absolute)
+/// or a repository at a revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencySource {
+    Path(PathBuf),
+    Git { url: String, rev: String },
+}
+
+/// A [`DependencyPackage`], checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDependencyPackage {
+    /// See [`DependencyPackage::package`]; `None` is the dependency's name.
+    pub package: Option<String>,
+    pub source: DependencySource,
+}
+
+impl DependencyPackage {
+    /// Exactly one of `path` and `git`, `rev` with `git` only; `path` made
+    /// absolute against `work_dir`.
+    fn resolve(&self, work_dir: &Path, language: &str, name: &str) -> Result<ResolvedDependencyPackage> {
+        let source = match (&self.path, &self.git, &self.rev) {
+            (Some(path), None, None) => DependencySource::Path(work_dir.join(path)),
+            (None, Some(url), Some(rev)) => DependencySource::Git { url: url.clone(), rev: rev.clone() },
+            (None, Some(_), None) => {
+                return Err(miette!(
+                    "target `{language}`: `dependency.{name}` sets `git` without `rev` - pin the revision \
+                     the package was generated at"
+                ))
+            }
+            (None, None, Some(_)) => {
+                return Err(miette!("target `{language}`: `dependency.{name}` sets `rev` without `git`"))
+            }
+            (None, None, None) => {
+                return Err(miette!(
+                    "target `{language}`: `dependency.{name}` says where the package is with `path`, \
+                     or `git` and `rev`"
+                ))
+            }
+            (Some(_), Some(_), _) | (Some(_), None, Some(_)) => {
+                return Err(miette!(
+                    "target `{language}`: `dependency.{name}` sets both `path` and `git` - it's one or the other"
+                ))
+            }
+        };
+        Ok(ResolvedDependencyPackage { package: self.package.clone(), source })
+    }
 }
 
 /// `validate_on_decode` as written in `comline.toml`: a mode that checks
@@ -596,6 +691,8 @@ pub struct Overrides<'a> {
     pub external_std: Option<bool>,
     /// `--validate-on-decode`.
     pub validate_on_decode: Option<&'a str>,
+    /// `--dependencies`: `inline` or `link`.
+    pub dependencies: Option<&'a str>,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
@@ -618,6 +715,10 @@ pub struct ResolvedTarget {
     pub flatten: bool,
     /// See [`Generate::external_std`].
     pub external_std: bool,
+    /// `dependencies = "link"`: see [`Generate::dependencies`].
+    pub link_dependencies: bool,
+    /// See [`Target::dependency_packages`], checked, by the dependency's name.
+    pub dependency_packages: std::collections::BTreeMap<String, ResolvedDependencyPackage>,
     /// See [`Generate::validate_on_decode`].
     pub validate_on_decode: ValidateOnDecode,
     /// Why `validate_on_decode` is off: set exactly when it is, from
@@ -742,6 +843,8 @@ pub fn resolve(
                         package_versions: None,
                         default_envelope: None,
                         external_std: None,
+                        dependencies: None,
+                        dependency_packages: Default::default(),
                         validate_on_decode: None,
                         async_api: None,
                         wire: Default::default(),
@@ -780,11 +883,12 @@ pub fn resolve(
         || ov.layout.is_some()
         || ov.mode.is_some()
         || ov.external_std.is_some()
-        || ov.validate_on_decode.is_some();
+        || ov.validate_on_decode.is_some()
+        || ov.dependencies.is_some();
     if field_override && selected.len() > 1 && ov.target.is_none() {
         return Err(miette!(
-            "`--out` / `--layout` / `--mode` / `--external-std` / `--validate-on-decode` \
-             need `--target <lang>` when more than one target is configured ({} here)",
+            "`--out` / `--layout` / `--mode` / `--external-std` / `--validate-on-decode` / \
+             `--dependencies` need `--target <lang>` when more than one target is configured ({} here)",
             selected.len()
         ));
     }
@@ -797,6 +901,7 @@ pub fn resolve(
     let env_mode = env_var("COMLINE_GENERATE_MODE");
     let env_external_std = env_var_bool("COMLINE_GENERATE_EXTERNAL_STD");
     let env_validate_on_decode = env_var("COMLINE_GENERATE_VALIDATE_ON_DECODE");
+    let env_dependencies = env_var("COMLINE_GENERATE_DEPENDENCIES");
 
     let mut resolved = Vec::with_capacity(selected.len());
     for t in selected {
@@ -849,6 +954,24 @@ pub fn resolve(
             cfg.generate.external_std,
             default_external_std(&mode),
         );
+        let dependencies = pick(
+            ov.dependencies,
+            &env_dependencies,
+            &t.dependencies,
+            &cfg.generate.dependencies,
+            DEFAULT_DEPENDENCIES,
+        );
+        if !DEPENDENCIES.contains(&dependencies.as_str()) {
+            return Err(miette!(
+                "target `{}`: `dependencies = \"{dependencies}\"` - expected `inline` or `link`",
+                t.language
+            ));
+        }
+        let dependency_packages = t
+            .dependency_packages
+            .iter()
+            .map(|(name, package)| Ok((name.clone(), package.resolve(work_dir, &t.language, name)?)))
+            .collect::<Result<_>>()?;
         // Same precedence; a flag or env var is one of the checking modes
         // (a give-up's reason is written in comline.toml).
         let (validate_on_decode, validate_on_decode_off) = match (
@@ -941,6 +1064,8 @@ pub fn resolve(
             versions,
             flatten: t.flatten,
             external_std,
+            link_dependencies: dependencies == "link",
+            dependency_packages,
             validate_on_decode,
             validate_on_decode_off,
             async_api: t.async_api.or(cfg.generate.async_api).unwrap_or(false),
@@ -1356,6 +1481,89 @@ mod tests {
         };
         let resolved = resolve(&cfg, &declared, Path::new("/x"), &ov).unwrap();
         assert!(resolved[0].external_std);
+    }
+
+    fn rust() -> [DeclaredLang; 1] {
+        [DeclaredLang {
+            language: "rust".into(),
+            lang_version: "1.85.0".into(),
+        }]
+    }
+
+    #[test]
+    fn dependencies_are_inlined_unless_linked() {
+        let resolved = resolve(&parse(""), &rust(), Path::new("/x"), &Overrides::default()).unwrap();
+        assert!(!resolved[0].link_dependencies);
+
+        let cfg = parse("[generate]\ndependencies = \"link\"\n");
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap();
+        assert!(resolved[0].link_dependencies);
+    }
+
+    #[test]
+    fn target_and_flag_dependencies_win_in_turn() {
+        let cfg = parse(
+            "[generate]\ndependencies = \"link\"\n\n\
+             [[generate.target]]\nlanguage = \"rust\"\ndependencies = \"inline\"\n",
+        );
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap();
+        assert!(!resolved[0].link_dependencies);
+
+        let ov = Overrides { dependencies: Some("link"), ..Default::default() };
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &ov).unwrap();
+        assert!(resolved[0].link_dependencies);
+    }
+
+    #[test]
+    fn an_unknown_dependencies_value_is_refused() {
+        let cfg = parse("[generate]\ndependencies = \"vendor\"\n");
+        let err = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap_err();
+        assert!(err.to_string().contains("expected `inline` or `link`"), "{err}");
+    }
+
+    #[test]
+    fn a_dependency_package_is_a_path_or_a_pinned_repository() {
+        let cfg = parse(
+            "[[generate.target]]\nlanguage = \"rust\"\ndependencies = \"link\"\n\n\
+             [generate.target.dependency.shared]\npath = \"../shared-rs\"\n\n\
+             [generate.target.dependency.base]\npackage = \"acme-base\"\n\
+             git = \"https://example.com/base\"\nrev = \"abc123\"\n",
+        );
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap();
+        let packages = &resolved[0].dependency_packages;
+        assert_eq!(
+            packages["shared"],
+            ResolvedDependencyPackage {
+                package: None,
+                source: DependencySource::Path(Path::new("/x").join("../shared-rs")),
+            }
+        );
+        assert_eq!(
+            packages["base"],
+            ResolvedDependencyPackage {
+                package: Some("acme-base".into()),
+                source: DependencySource::Git {
+                    url: "https://example.com/base".into(),
+                    rev: "abc123".into(),
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_dependency_package_says_where_it_is_once() {
+        for (body, says) in [
+            ("git = \"https://example.com/base\"\n", "without `rev`"),
+            ("rev = \"abc123\"\n", "without `git`"),
+            ("package = \"acme-base\"\n", "with `path`, or `git` and `rev`"),
+            ("path = \"../base\"\ngit = \"https://example.com/base\"\nrev = \"abc\"\n", "both `path` and `git`"),
+        ] {
+            let cfg = parse(&format!(
+                "[[generate.target]]\nlanguage = \"rust\"\n\n[generate.target.dependency.base]\n{body}"
+            ));
+            let err = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap_err();
+            assert!(err.to_string().contains(says), "{body}: {err}");
+        }
     }
 
     #[test]
