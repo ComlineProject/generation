@@ -153,6 +153,9 @@ pub fn corpus() -> Vec<Fixture> {
         // Two applications in one package, so a side can provide a subset of
         // its protocols and the Hello lists only that (generation#153).
         connections_subset(),
+        // A dependency's schemas naming each other relative to the
+        // dependency, as core writes them (generation#176).
+        dependency_imports(),
     ]
 }
 
@@ -964,6 +967,51 @@ pub fn dependency_and_own_protocols() -> Fixture {
     fixture.name = "dependency_and_own_protocols";
     fixture.schemas[1].1.push(defaulted_protocol("Chat"));
     fixture
+}
+
+/// A package using a type of a dependency's that names another of the
+/// dependency's. The dependency's schemas are in the request under its name
+/// (`localdeps/geo`), but core writes the names between them relative to the
+/// dependency: `geo::Point`, `package::geo::Point`, or a type named by its
+/// full path with no `use`. Taken as written, each names no schema in the
+/// request, and was emitted as a path to a module that doesn't exist (Rust)
+/// or a bare name nothing imports (TypeScript): generation#176.
+pub fn dependency_imports() -> Fixture {
+    Fixture::package(
+        "dependency_imports",
+        vec![
+            (
+                "localdeps/geo".to_string(),
+                vec![structure("Point", vec![field("x", "s32", false), field("y", "s32", false)])],
+            ),
+            (
+                "localdeps/shapes".to_string(),
+                vec![
+                    import("geo::Point", None),
+                    structure("Line", vec![field("a", "Point", false), field("b", "Point", false)]),
+                ],
+            ),
+            (
+                "localdeps/paths".to_string(),
+                vec![
+                    import("package::geo::Point", Some("Spot")),
+                    structure(
+                        "Path",
+                        vec![field("start", "Spot", false), field("rest", "geo::Point[]", false)],
+                    ),
+                ],
+            ),
+            (
+                "api".to_string(),
+                vec![
+                    import("localdeps::shapes::Line", None),
+                    import("localdeps::paths::Path", None),
+                    structure("Drawing", vec![field("line", "Line", false), field("path", "Path", true)]),
+                ],
+            ),
+        ],
+    )
+    .with_dependencies(&["localdeps"])
 }
 
 /// A package with no dependencies whose protocol is in a schema under a
