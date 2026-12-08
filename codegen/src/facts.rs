@@ -1,5 +1,6 @@
-//! The facts a frozen version records for `comline.handshake@2` and for envelopes that
-//! call by wire number (`comline.call@3`, `calls = by_id`): what
+//! The facts a frozen version records for handshakes that compare schemas
+//! per protocol (`comline.handshake@2`, `schema_comparison = per_protocol`) and for
+//! envelopes that call by wire number (`comline.call@3`, `calls = by_id`): what
 //! [`GenerateRequest::facts`] carries (runtime#15).
 //!
 //! Core computes them from the package's history (`comline_core::compat`),
@@ -19,16 +20,19 @@ use crate::connections::{self, PackageConnection, Provider};
 use crate::protocol::{WireMapping, GenerateRequest, Packages};
 
 // External Uses
-use comline_core::wire::{official, WireKind};
-use comline_core::schema::idl::annotations::{HandshakeValue, FORMAT_JSON};
+use comline_core::wire::WireKind;
+use comline_core::schema::idl::annotations::HandshakeValue;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::schema::ir::frozen::unit_items;
 use eyre::{bail, eyre, Result};
 use serde::{Deserialize, Serialize};
 
-/// The envelope that calls by wire numbers.
+/// The envelope that calls by wire numbers. Decisions read its facts
+/// ([`calls_by_id`]); the name is for the string generator, and tests.
 pub const ENVELOPE_CALL3: &str = "comline.call@3";
-/// The handshake that checks compatibility by facts.
+/// The handshake that checks compatibility by facts. Decisions read its facts
+/// ([`compares_per_protocol`](crate::wire::compares_per_protocol)); the
+/// name is for the string generator's `comline.handshake@2`-specific output, and tests.
 pub const HANDSHAKE_2: &str = "comline.handshake@2";
 
 /// What a version provides for `comline.handshake@2`: core's `compat::PackageFacts`.
@@ -72,7 +76,7 @@ pub struct FunctionFacts {
 pub struct WireEntryFacts {
     /// `format`, `envelope` or `handshake`.
     pub kind: String,
-    /// Canonical: `comline.packed@1`, `comline.call@3`, `comline.handshake@2`.
+    /// Canonical: `packed@1`, `comline.call@3`, `comline.handshake@2`.
     pub name: String,
     pub params: BTreeMap<String, String>,
     /// blake3, hex, of the wire entry's kind, name and parameters.
@@ -82,18 +86,20 @@ pub struct WireEntryFacts {
 /// Whether the envelope `name` addresses calls by wire numbers
 /// (`calls = by_id`): `comline.call@3`, or a declared envelope stating it.
 pub fn calls_by_id(wire: &BTreeMap<String, WireMapping>, name: &str) -> bool {
-    let calls = match official::profile(WireKind::Envelope, name) {
-        Some(profile) => profile.stated("calls"),
-        None => wire.get(name).and_then(|mapping| mapping.calls.clone()),
-    };
-    calls.as_deref() == Some("by_id")
+    crate::wire::fact(wire, WireKind::Envelope, name, crate::wire::CALLS).as_deref()
+        == Some("by_id")
 }
 
 /// Whether a protocol with these parameters needs facts: its envelope calls
-/// by wire number, or its handshake is `comline.handshake@2`.
+/// by wire number, or its handshake compares schemas per protocol.
 pub fn needed_by(wire: &BTreeMap<String, WireMapping>, parameters: &[FrozenUnit]) -> bool {
-    calls_by_id(wire, &connections::envelope_name(parameters))
-        || connections::handshake_name(parameters) == HANDSHAKE_2
+    calls_by_id(wire, &connections::envelope_name(parameters)) || per_protocol(wire, parameters)
+}
+
+/// Whether a protocol with these parameters runs a handshake that compares
+/// schemas per protocol.
+fn per_protocol(wire: &BTreeMap<String, WireMapping>, parameters: &[FrozenUnit]) -> bool {
+    crate::wire::compares_per_protocol(wire, &connections::handshake_name(parameters))
 }
 
 /// Whether any protocol in `schemas` needs facts ([`needed_by`]). Nothing
@@ -203,7 +209,7 @@ pub fn addressing(
         })
         .collect::<Result<_>>()?;
     let calls = if by_id { numbers.clone() } else { (0..names.len() as u16).collect() };
-    let checks = (connections::handshake_name(parameters) == HANDSHAKE_2).then_some(numbers);
+    let checks = per_protocol(&req.wire, parameters).then_some(numbers);
     Ok(Addressing { protocol: facts.number, calls, checks, by_id })
 }
 
@@ -302,11 +308,13 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
             problems.push(e.to_string());
             continue;
         }
-        let on = connections::on_connection_among(&req.schemas, req.packages(), parameters);
-        if connections::handshake_name(parameters) == HANDSHAKE_2 && !on {
+        let on = connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters);
+        if per_protocol(&req.wire, parameters) && !on {
             problems.push(format!(
-                "protocol `{namespace}::{name}` runs `comline.handshake@2` off a connection (`{}`), which isn't supported: \
-                 use a connection envelope such as `comline.call@3`",
+                "protocol `{namespace}::{name}` runs the `{}` handshake off a connection (`{}`), which isn't \
+                 supported: it compares schemas per protocol, which only a connection carries; use a connection \
+                 envelope such as `comline.call@3`",
+                connections::handshake_name(parameters),
                 connections::envelope_name(parameters)
             ));
         }
@@ -314,32 +322,43 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
-    if let Some(connection) = handshake2_connection(req)? {
-        hello(req, &connection)?;
+    if let Some(connection) = per_protocol_connection(req)? {
+        package_facts(req, &connection)?;
     }
     Ok(())
 }
 
-/// The package's connection when it runs `comline.handshake@2`; `Err` when some
-/// protocol runs `comline.handshake@2` but the protocols on a connection don't share
-/// one.
-pub fn handshake2_connection(req: &GenerateRequest) -> Result<Option<PackageConnection>> {
-    let runs = connections::protocols(&req.schemas).any(|(namespace, name, parameters, _)| {
+/// The package's connection when its handshake compares schemas per
+/// protocol (`comline.handshake@2`); `Err` when some protocol runs such a handshake
+/// but the protocols on a connection don't share one.
+pub fn per_protocol_connection(req: &GenerateRequest) -> Result<Option<PackageConnection>> {
+    let runs = connections::protocols(&req.schemas).find(|(namespace, name, parameters, _)| {
         connections::reached(req.packages(), namespace, name)
-            && connections::handshake_name(parameters) == HANDSHAKE_2
-            && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            && per_protocol(&req.wire, parameters)
+            && connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
     });
-    if !runs {
-        return Ok(None);
-    }
-    match connections::package_connection_among(&req.schemas, req.packages()).map_err(|d| d.reason) {
-        Ok(Some(c)) if c.handshake == HANDSHAKE_2 => Ok(Some(c)),
+    let Some((_, _, parameters, _)) = runs else { return Ok(None) };
+    match connections::package_connection_among(&req.schemas, req.packages(), &req.wire).map_err(|d| d.reason) {
+        Ok(Some(c)) if crate::wire::compares_per_protocol(&req.wire, &c.handshake) => Ok(Some(c)),
         Ok(_) => Ok(None),
-        Err(why) => bail!("`comline.handshake@2` runs one handshake per connection, and {why}"),
+        Err(why) => bail!(
+            "the `{}` handshake compares schemas per protocol, which takes one handshake per connection, and {why}",
+            connections::handshake_name(parameters)
+        ),
     }
 }
 
-/// `comline.handshake@2`'s four parameters, each its value as written or its default.
+/// The parameters the package connection's handshake is written with,
+/// `(name, value)`, those left at their default left out: what generated
+/// code builds the handshake with, without knowing what they mean.
+pub fn handshake_params(connection: &PackageConnection) -> Vec<(String, String)> {
+    connection.handshake_value.params.iter().map(|(name, value)| (name.clone(), value.clone())).collect()
+}
+
+/// `comline.handshake@2`'s four parameters, each its value as written or its default:
+/// for the string generator's `comline.handshake@2`-specific output. A generator that
+/// writes against the runtime's per-protocol handshake passes
+/// [`handshake_params`] instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake2Params {
     /// `protocol` or `package`.
@@ -365,13 +384,13 @@ impl Handshake2Params {
 }
 
 /// The parameters the package connection's protocols state (the package
-/// connection guarantees they're the same).
+/// connection guarantees they're the same), for the string generator.
 pub fn handshake2_params(req: &GenerateRequest) -> Handshake2Params {
     let value = connections::protocols(&req.schemas)
         .find(|(namespace, name, parameters, _)| {
             connections::reached(req.packages(), namespace, name)
                 && connections::handshake_name(parameters) == HANDSHAKE_2
-                && connections::on_connection_among(&req.schemas, req.packages(), parameters)
+                && connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
         })
         .map(|(_, _, parameters, _)| HandshakeValue::of_protocol(parameters))
         .unwrap_or_else(|| HandshakeValue::named(HANDSHAKE_2));
@@ -401,114 +420,19 @@ pub struct HelloProtocol {
 /// [`hello_parts`] has the same pieces per protocol, for a Hello of fewer
 /// protocols than the connection's.
 pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(Vec<u8>, Vec<HelloProtocol>)> {
-    let facts = req.facts.as_ref().ok_or_else(|| {
-        eyre!(
-            "the package's connection runs `comline.handshake@2`, and the request carries no facts: `comline generation` \
-             supplies them from the package's build history (run `comline build` first)"
-        )
-    })?;
-    let id = facts.id.as_deref().ok_or_else(|| {
-        eyre!(
-            "the package's connection runs `comline.handshake@2`, which identifies the package by its `id`, and version {} \
-             was built without one: run `comline build`, which writes one into config.idp",
-            facts.version
-        )
-    })?;
-    let id = hash128(id).ok_or_else(|| eyre!("package id `{id}` isn't 32 hex digits"))?;
-    let (release, pre) = version(&facts.version)
-        .ok_or_else(|| eyre!("package version `{}` isn't `major.minor.patch[-pre]`", facts.version))?;
-
-    // The connection's wire_entries, from the facts.
-    let format = if crate::wire::writes_json(&req.wire, &connection.envelope) {
-        FORMAT_JSON.to_string()
-    } else {
-        crate::wire::canonical(&req.wire_format)
-    };
-    let formats: Vec<&WireEntryFacts> = facts.wire_entries.iter().filter(|e| e.kind == "format").collect();
-    let mut wire_entries: Vec<(u8, [u8; 16])> = vec![];
-    let pick = |e: &&WireEntryFacts| match e.kind.as_str() {
-        // One format in play is the connection's; of several, the one by name.
-        "format" => formats.len() == 1 || e.name == format,
-        "envelope" => e.name == connection.envelope,
-        "handshake" => e.name == connection.handshake,
-        _ => false,
-    };
-    for e in facts.wire_entries.iter().filter(pick) {
-        let kind = match e.kind.as_str() {
-            "format" => 0,
-            "envelope" => 1,
-            _ => 2,
-        };
-        let hash = hash128(&e.param_hash).ok_or_else(|| eyre!("wire entry `{}`'s hash isn't hex", e.name))?;
-        wire_entries.push((kind, hash));
-    }
-    wire_entries.sort();
-    wire_entries.dedup();
-    for (kind, what) in [(0, "format"), (1, "envelope"), (2, "handshake")] {
-        if !wire_entries.iter().any(|(k, _)| *k == kind) {
-            bail!("the package's facts record no {what} for its `comline.handshake@2` connection: run `comline build`");
-        }
-    }
-
-    let mut protocols = vec![];
-    for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
-        // A dependency's protocol isn't on the connection, so not this
-        // package's to declare.
-        if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
-        {
-            continue;
-        }
-        let p = protocol(Some(facts), namespace, name)
-            .ok_or_else(|| missing(Some(facts), req.packages(), namespace, name, parameters))?;
-        let addressing = addressing_in(req, namespace, name, parameters, functions)?;
-        let names = functions.iter().filter_map(|f| match f {
-            FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.clone()),
-            _ => None,
-        });
-        let line = version(&p.line).map(|(r, _)| r).ok_or_else(|| eyre!("line `{}` isn't a release", p.line))?;
-        let shape = hash128(&p.shape_hash).ok_or_else(|| eyre!("shape hash of `{}` isn't hex", p.path))?;
-        let mut numbers = addressing.checks.clone().unwrap_or_default();
-        numbers.sort_unstable();
-        numbers.dedup();
-        protocols.push((
-            p.number,
-            line,
-            shape,
-            numbers,
-            HelloProtocol {
-                namespace: namespace.to_string(),
-                name: name.to_string(),
-                number: p.number,
-                line: p.line.clone(),
-                functions: names.zip(addressing.checks.unwrap_or_default()).collect(),
-            },
-        ));
-    }
-    protocols.sort_by_key(|p| p.0);
-
-    let exchange = Handshake2Params::of(&connection.handshake_value).exchange;
-    let mut out = vec![b'C', b'O', 2, 1, if exchange == "symmetric" { 1 } else { 0 }];
-    out.extend_from_slice(&id);
-    put_release(release, &mut out);
-    varint(pre.len() as u32, &mut out);
-    out.extend_from_slice(pre.as_bytes());
-    varint(wire_entries.len() as u32, &mut out);
-    for (kind, hash) in &wire_entries {
-        out.push(*kind);
-        out.extend_from_slice(hash);
-    }
-    varint(protocols.len() as u32, &mut out);
-    for (number, line, shape, functions, _) in &protocols {
-        varint(*number as u32, &mut out);
-        put_release(*line, &mut out);
-        out.extend_from_slice(shape);
-        varint(functions.len() as u32, &mut out);
-        for f in functions {
-            varint(*f as u32, &mut out);
-        }
-    }
-    Ok((out, protocols.into_iter().map(|p| p.4).collect()))
+    let parts = hello_parts(req, connection)?;
+    let protocols = parts
+        .protocols
+        .iter()
+        .map(|p| HelloProtocol {
+            namespace: p.namespace.clone(),
+            name: p.name.clone(),
+            number: p.number,
+            line: p.line.clone(),
+            functions: p.functions.clone(),
+        })
+        .collect();
+    Ok((parts.assemble_all(), protocols))
 }
 
 /// One protocol's entry of a Hello: what the peer is told about it, and what
@@ -562,6 +486,24 @@ pub struct HelloWireEntry {
     pub kind: u8,
     /// The first 16 bytes of its parameter hash.
     pub hash: [u8; 16],
+}
+
+/// What an end tells the peer under a handshake that compares schemas per
+/// protocol ([`package_facts`]): the package's id and version, the
+/// connection's wire_entries, and the package connection's protocols, one
+/// [`HelloEntry`] each, ascending by wire number. Each is in the order the
+/// runtime's handshake wants it, whichever protocols an end lists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageParts {
+    /// The package's `id`.
+    pub package: [u8; 16],
+    /// The version's release.
+    pub version: (u32, u32, u32),
+    /// The version's pre-release (`dev.2`), empty for a release.
+    pub pre: String,
+    pub wire_entries: Vec<HelloWireEntry>,
+    /// Every protocol on the package connection, ascending by wire number.
+    pub protocols: Vec<HelloEntry>,
 }
 
 /// What a `comline.handshake@2` Hello is built from, per protocol: [`hello`]'s pieces
@@ -628,24 +570,27 @@ impl HelloParts {
     }
 }
 
-/// What this end's Hello is built from, per protocol ([`HelloParts`]): the
-/// same facts, checks and errors as [`hello`], and the same protocols (those
-/// on the package connection), but kept apart instead of put together.
-///
-/// A generator emits them, and generated `accept` / `connect` assemble the
-/// Hello of the protocols actually provided and called. With every protocol
-/// among them, that Hello is [`hello`]'s, byte for byte.
-pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Result<HelloParts> {
+/// What an end of the package connection tells the peer, when its handshake
+/// compares schemas per protocol: the package's id and version, the
+/// connection's wire_entries, and one entry per protocol on the connection
+/// ([`PackageParts`]). A generator writes them out, and generated `accept` /
+/// `connect` build the handshake from the entries of the protocols actually
+/// provided and called. Refused when the facts can't give them.
+pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> Result<PackageParts> {
+    let runs = format!(
+        "the package's connection runs the `{}` handshake, which compares schemas per protocol",
+        connection.handshake
+    );
     let facts = req.facts.as_ref().ok_or_else(|| {
         eyre!(
-            "the package's connection runs `comline.handshake@2`, and the request carries no facts: `comline generation` \
-             supplies them from the package's build history (run `comline build` first)"
+            "{runs}, and the request carries no facts: `comline generation` supplies them from the package's \
+             build history (run `comline build` first)"
         )
     })?;
     let id = facts.id.as_deref().ok_or_else(|| {
         eyre!(
-            "the package's connection runs `comline.handshake@2`, which identifies the package by its `id`, and version {} \
-             was built without one: run `comline build`, which writes one into config.idp",
+            "{runs} and identifies the package by its `id`, and version {} was built without one: run \
+             `comline build`, which writes one into config.idp",
             facts.version
         )
     })?;
@@ -653,11 +598,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
     let (package_version, pre) = version(&facts.version)
         .ok_or_else(|| eyre!("package version `{}` isn't `major.minor.patch[-pre]`", facts.version))?;
 
-    let format = if crate::wire::writes_json(&req.wire, &connection.envelope) {
-        FORMAT_JSON.to_string()
-    } else {
-        crate::wire::canonical(&req.wire_format)
-    };
+    let format = crate::wire::connection_format(&req.wire, &req.wire_format, &connection.envelope);
     let formats = facts.wire_entries.iter().filter(|e| e.kind == "format").count();
     let mut wire_entries = vec![];
     for e in &facts.wire_entries {
@@ -677,7 +618,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
     wire_entries.dedup();
     for (kind, what) in [(0, "format"), (1, "envelope"), (2, "handshake")] {
         if !wire_entries.iter().any(|e| e.kind == kind) {
-            bail!("the package's facts record no {what} for its `comline.handshake@2` connection: run `comline build`");
+            bail!("the package's facts record no {what} for its connection, whose `{}` handshake compares schemas per protocol: run `comline build`", connection.handshake);
         }
     }
 
@@ -686,7 +627,7 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
         // A dependency's protocol isn't on the connection, so not this
         // package's to declare.
         if !connections::reached(req.packages(), namespace, name)
-            || !connections::on_connection_among(&req.schemas, req.packages(), parameters)
+            || !connections::on_connection_among(&req.schemas, req.packages(), &req.wire, parameters)
         {
             continue;
         }
@@ -712,11 +653,22 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
     }
     protocols.sort_by_key(|p| p.number);
 
+    Ok(PackageParts { package, version: package_version, pre: pre.to_string(), wire_entries, protocols })
+}
+
+
+/// What `comline.handshake@2`'s Hello is built from ([`HelloParts`]): [`package_facts`],
+/// and the `exchange` its parameters set. For the string generator's
+/// `comline.handshake@2`-specific output; generated `accept` / `connect` assemble the
+/// Hello of the protocols actually provided and called. With every protocol
+/// among them, that Hello is [`hello`]'s, byte for byte.
+pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Result<HelloParts> {
+    let PackageParts { package, version, pre, wire_entries, protocols } = package_facts(req, connection)?;
     Ok(HelloParts {
         exchange: Handshake2Params::of(&connection.handshake_value).exchange,
         package,
-        version: package_version,
-        pre: pre.to_string(),
+        version,
+        pre,
         wire_entries,
         protocols,
     })
@@ -849,6 +801,19 @@ mod tests {
     }
 
     #[test]
+    fn the_handshakes_parameters_are_passed_as_written() {
+        let connection = PackageConnection {
+            envelope: ENVELOPE_CALL3.into(),
+            handshake: HANDSHAKE_2.into(),
+            handshake_value: HandshakeValue::with(HANDSHAKE_2, [("scope", "package"), ("exchange", "offer")]),
+            server: vec![],
+            client: vec![],
+        };
+        // `exchange = offer` is its default, so not written.
+        assert_eq!(handshake_params(&connection), vec![("scope".to_string(), "package".to_string())]);
+    }
+
+    #[test]
     fn a_dependencys_protocol_needs_no_facts_of_the_package() {
         let req = request(&[]);
         // Found by the old `needed`, which can't tell it from the package's.
@@ -941,7 +906,7 @@ mod tests {
         assert_eq!(namespace, "chat/admin");
         let at = addressing_in(&req, namespace, name, parameters, functions).unwrap();
         assert_eq!(at, Addressing { protocol: 7, calls: vec![3], checks: Some(vec![3]), by_id: true });
-        let connection = handshake2_connection(&req).unwrap().unwrap();
+        let connection = per_protocol_connection(&req).unwrap().unwrap();
         let (_, protocols) = hello(&req, &connection).unwrap();
         let hello: Vec<_> = protocols.iter().map(|p| (p.namespace.as_str(), p.name.as_str(), p.number)).collect();
         assert_eq!(hello, [("chat/admin", "Chat", 7)]);
@@ -1021,12 +986,12 @@ mod tests {
     #[test]
     fn the_package_connection_carries_the_packages_protocols_only() {
         let mut req = request(&[]);
-        assert_eq!(handshake2_connection(&req).unwrap(), None);
-        assert_eq!(connections::package_connection_among(&req.schemas, req.packages()).unwrap(), None);
+        assert_eq!(per_protocol_connection(&req).unwrap(), None);
+        assert_eq!(connections::package_connection_among(&req.schemas, req.packages(), &req.wire).unwrap(), None);
 
         req = request(&["Chat"]);
         req.facts = Some(facts_of(&["Chat"]));
-        let connection = handshake2_connection(&req).unwrap().unwrap();
+        let connection = per_protocol_connection(&req).unwrap().unwrap();
         let provided: Vec<_> = connection.server.iter().map(|p| (p.namespace.as_str(), p.name.as_str())).collect();
         assert_eq!(provided, [("api", "Chat")]);
         let (_, protocols) = hello(&req, &connection).unwrap();
@@ -1038,7 +1003,7 @@ mod tests {
     fn the_hello_parts_give_the_hello_and_its_errors() {
         let mut req = request(&["Chat", "Other"]);
         req.facts = Some(facts_of(&["Chat", "Other"]));
-        let connection = handshake2_connection(&req).unwrap().unwrap();
+        let connection = per_protocol_connection(&req).unwrap().unwrap();
         let (bytes, _) = hello(&req, &connection).unwrap();
         let parts = hello_parts(&req, &connection).unwrap();
         assert_eq!(parts.assemble_all(), bytes);
@@ -1069,11 +1034,11 @@ mod tests {
             hello_parts(&no_facts, &connection).unwrap_err().to_string(),
             hello(&no_facts, &connection).unwrap_err().to_string()
         );
-        let mut no_envelope = req.clone();
-        no_envelope.facts.as_mut().unwrap().wire_entries.retain(|e| e.kind != "envelope");
+        let mut no_framing = req.clone();
+        no_framing.facts.as_mut().unwrap().wire_entries.retain(|e| e.kind != "envelope");
         assert_eq!(
-            hello_parts(&no_envelope, &connection).unwrap_err().to_string(),
-            hello(&no_envelope, &connection).unwrap_err().to_string()
+            hello_parts(&no_framing, &connection).unwrap_err().to_string(),
+            hello(&no_framing, &connection).unwrap_err().to_string()
         );
     }
 
