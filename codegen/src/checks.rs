@@ -395,6 +395,7 @@ mod tests {
             facts: None,
             dependencies: vec![],
             provenance: Default::default(),
+            linked: Default::default(),
         }
     }
 

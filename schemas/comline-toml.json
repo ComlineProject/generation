@@ -10,6 +10,29 @@
       ],
       "type": "string"
     },
+    "DependencyPackage": {
+      "additionalProperties": false,
+      "description": "A package a linked dependency is found in, rather than one generated for\nit: a directory, or a git repository at a revision.",
+      "properties": {
+        "git": {
+          "description": "Its git repository; needs `rev`.",
+          "type": "string"
+        },
+        "package": {
+          "description": "The package's name in its own manifest (a crate's `name`). Default:\nthe dependency's name.",
+          "type": "string"
+        },
+        "path": {
+          "description": "Its directory, relative to `comline.toml`.",
+          "type": "string"
+        },
+        "rev": {
+          "description": "The revision of `git` to use.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
     "Doc": {
       "additionalProperties": false,
       "description": "The `[doc]` table: `comline doc`'s settings. Each key has a flag that\noverrides it.",
@@ -122,6 +145,15 @@
           "description": "`true`: protocols on a connection get async handlers and senders\n(Rust's `AsyncConnection`), shared by every target unless overridden.\nA generator whose output is async anyway ignores it. Default `false`.",
           "type": "boolean"
         },
+        "dependencies": {
+          "default": "inline",
+          "description": "How the package's dependencies are generated: `inline` (the default:\ntheir schemas become modules of the package's own output) or `link`\n(each is its own package, which the output depends on: generated\nunder `deps/<package>/` next to it, unless the target's\n`dependency.<name>` names one). Shared by every target unless\noverridden. Only a generator that knows how (today, Rust's) links.",
+          "enum": [
+            "inline",
+            "link"
+          ],
+          "type": "string"
+        },
         "external_std": {
           "description": "`true`: reference `comline_std` as its own package instead of inlining\nit, shared by every target unless overridden. Only a generator that\nknows how (today, Rust's) acts on it. Defaults on in `lib` mode, off in\n`code` mode.",
           "type": "boolean"
@@ -212,6 +244,21 @@
         "async": {
           "description": "Whether this target's protocols on a connection get async handlers and\nsenders. Overrides `[generate] async`.",
           "type": "boolean"
+        },
+        "dependencies": {
+          "description": "How this target generates the package's dependencies: `inline` or\n`link`. Overrides `[generate] dependencies`.",
+          "enum": [
+            "inline",
+            "link"
+          ],
+          "type": "string"
+        },
+        "dependency": {
+          "additionalProperties": {
+            "$ref": "#/definitions/DependencyPackage"
+          },
+          "description": "An existing package to link a dependency to, instead of generating\none, by the name config.idp gives the dependency:\n`[generate.target.dependency.shared] path = \"../shared-rs\"`. Only\nread when the target links its dependencies.",
+          "type": "object"
         },
         "external_std": {
           "description": "Whether this target references `comline_std` as its own package.\nOverrides `[generate] external_std`.",

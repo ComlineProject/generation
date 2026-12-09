@@ -26,6 +26,7 @@ fn request(fx: &Fixture) -> GenerateRequest {
         facts: None,
         dependencies: vec![],
         provenance: Default::default(),
+        linked: Default::default(),
     };
     assert!(facts::needed_in(&req));
     req.facts = Some(facts_for(&fx.schemas, "comline.packed@1"));

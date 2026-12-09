@@ -760,6 +760,7 @@ mod tests {
             facts: None,
             dependencies: vec!["localdeps".into()],
             provenance: BTreeMap::new(),
+            linked: Default::default(),
         }
     }
 

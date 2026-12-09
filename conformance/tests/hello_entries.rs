@@ -32,6 +32,7 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
         facts: None,
         dependencies,
         provenance: Default::default(),
+        linked: Default::default(),
     };
     if facts::needed_in(&req) {
         let own: Vec<_> = fx

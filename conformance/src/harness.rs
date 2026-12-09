@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use comline_codegen::connections;
 use comline_codegen::features::{self, Column, Feature, Options, State, SupportTable};
 use comline_codegen::versions::{LangVersion, Versions};
-use comline_codegen::{protocol, GenerateRequest, GeneratedFile, Registry};
+use comline_codegen::{protocol, GenerateRequest, GeneratedFile, LinkedPackage, PackageSource, Registry};
 use comline_core::schema::idl::annotations::DEFAULT_FORMAT;
 use comline_core::schema::ir::frozen::cas::blob::schema_ir_hash;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
@@ -88,6 +88,7 @@ fn options(fx: &Fixture) -> Options {
     Options {
         mode: Some(fx.mode),
         external_std: fx.external_std,
+        linked: fx.linked,
         validate_on_decode: fx.validate_on_decode,
         wire_format: fx.wire_format.map(str::to_string),
         async_api: fx.async_api,
@@ -154,6 +155,21 @@ fn request_for(
         facts: None,
         dependencies: dependencies.iter().map(|d| d.to_string()).collect(),
         provenance: Default::default(),
+        // Each dependency at `deps/<name>`, where `comline generation` puts
+        // the packages it generates for them.
+        linked: match options.linked {
+            true => dependencies
+                .iter()
+                .map(|d| {
+                    let package = LinkedPackage {
+                        package: d.to_string(),
+                        source: PackageSource::Path(format!("deps/{d}")),
+                    };
+                    (d.to_string(), package)
+                })
+                .collect(),
+            false => Default::default(),
+        },
     };
     // Only a package that needs them gets facts, as from `comline generation`:
     // the package's own, a dependency's protocols having their own package's.
