@@ -17,6 +17,7 @@ pub mod wire;
 pub mod facts;
 pub mod linking;
 pub mod features;
+pub mod fingerprint;
 pub mod modules;
 pub mod naming;
 pub mod protocol;
@@ -78,6 +79,22 @@ pub struct Generator {
     pub versions: Versions,
     /// Its own documentation pages, by topic; empty for none.
     pub docs: docs::DocsTable,
+    /// What it bumps when its output for the same request changes shape
+    /// (see [`fingerprint`]).
+    pub api_revision: u32,
+    /// The parts of its [`fingerprint::Fingerprint`] beyond the request's
+    /// options ([`fingerprint::options`]): the revisions of the runtime
+    /// packages it pins, say. [`fingerprint::no_parts`] for none.
+    pub parts: fn(&GenerateRequest) -> std::collections::BTreeMap<String, String>,
+}
+
+impl Generator {
+    /// How it generates `req`, as it states in its response and emits.
+    pub fn fingerprint(&self, req: &GenerateRequest) -> fingerprint::Fingerprint {
+        let mut parts = fingerprint::options(req, &self.versions);
+        parts.extend((self.parts)(req));
+        fingerprint::Fingerprint::new(self.language, self.api_revision, parts)
+    }
 }
 
 /// A documentation renderer: a documentation model in, files out
@@ -282,6 +299,8 @@ mod tests {
             generate: noop,
             support: &[],
             docs: &[],
+            api_revision: 1,
+            parts: fingerprint::no_parts,
             versions: Versions {
                 floor,
                 changes: &[],

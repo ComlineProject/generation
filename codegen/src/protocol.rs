@@ -609,6 +609,12 @@ pub struct Generated {
     pub files: Vec<FileOut>,
     /// Anything worth telling the user that didn't stop generation.
     pub diagnostics: Vec<String>,
+    /// How the files were generated (generation#180): a generator answering
+    /// `Generate` states it, and a host compares it with the packages the
+    /// output links. Absent from a renderer's answer, and from a generator
+    /// that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::fingerprint::Fingerprint>,
 }
 
 /// One generated file, relative to the target's output root.
@@ -728,6 +734,7 @@ fn render(registry: &Registry, req: &RenderRequest) -> Response {
         Ok(Ok(files)) => Response::Render(Generated {
             files: files.into_iter().map(FileOut::from).collect(),
             diagnostics: vec![],
+            fingerprint: None,
         }),
         Ok(Err(e)) => error(format!("{e:#}")),
         Err(panic) => error(format!(
@@ -756,6 +763,7 @@ fn generate(registry: &Registry, req: &GenerateRequest) -> Response {
         Ok(Ok(files)) => Response::Generate(Generated {
             files: files.into_iter().map(FileOut::from).collect(),
             diagnostics: vec![],
+            fingerprint: Some(resolved.generator.fingerprint(&req)),
         }),
         Ok(Err(e)) => error(format!("{e:#}")),
         Err(panic) => error(format!(
@@ -999,6 +1007,8 @@ mod tests {
                 generate: |_| Ok(vec![]),
                 support: &[],
                 docs: &[],
+                api_revision: 1,
+                parts: crate::fingerprint::no_parts,
                 versions: Versions {
                     floor,
                     changes: &[],
@@ -1038,6 +1048,7 @@ mod tests {
             Response::Generate(Generated {
                 files: vec![file("a.rs")],
                 diagnostics: vec!["note".into()],
+                fingerprint: None,
             }),
         )
         .unwrap();
@@ -1048,6 +1059,7 @@ mod tests {
                 Response::Generate(Generated {
                     files: vec![file("a.rs"), file("../x")],
                     diagnostics: vec![],
+                    fingerprint: None,
                 }),
             )
             .unwrap_err(),
@@ -1173,6 +1185,8 @@ mod tests {
             generate: toy,
             support: TOY_SUPPORT,
             docs: TOY_DOCS,
+            api_revision: 1,
+            parts: crate::fingerprint::no_parts,
             versions: Versions {
                 floor: "2.0",
                 changes: &[],
@@ -1218,6 +1232,7 @@ mod tests {
         round_trip(Response::Render(Generated {
             files: vec![],
             diagnostics: vec![],
+            fingerprint: None,
         }));
         let Response::Render(out) = answer(&Request::render(render_request("{}"))) else {
             panic!()
@@ -1341,10 +1356,12 @@ mod tests {
                 contents: vec![0, 159, 255],
             }],
             diagnostics: vec!["careful".into()],
+            fingerprint: None,
         }));
         round_trip(Response::Generate(Generated {
             files: vec![],
             diagnostics: vec![],
+            fingerprint: None,
         }));
         round_trip(Response::Error {
             message: "no".into(),
