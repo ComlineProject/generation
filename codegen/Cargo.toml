@@ -12,7 +12,7 @@ license = "GPL-3.0-only"
 # The IR only (`default-features = false`): a generator reads frozen IR and
 # never parses, and without core's parser (tree-sitter) a generator binary
 # can be built for `wasm32-wasip1`.
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "bce5f3af11664e1869821ee0bac7c447b0d7fa3e", default-features = false }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "fc02d16353bb097ff598d39076a02acee9707741", default-features = false }
 
 eyre = "0.6.8"
 # The generation fingerprint's hash, as core hashes a schema's IR.
@@ -39,4 +39,4 @@ compiler = ["comline-core/compiler"]
 jsonschema = { version = "=0.58.6", default-features = false }
 toml = "0.8"
 # The tests compile schemas, so they need core's compiler.
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "bce5f3af11664e1869821ee0bac7c447b0d7fa3e" }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "fc02d16353bb097ff598d39076a02acee9707741" }
