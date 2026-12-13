@@ -13,9 +13,13 @@
 //! - [`linking`]: the dependencies a target links as packages of their own
 //!   (`dependencies = "link"`), and where each one's crate goes.
 //!
-//! Running a generator and writing its files stay with the host.
+//! - [`generate`]: all of it, from a package's directory to every file its
+//!   targets write, its linked dependencies' crates among them.
+//!
+//! Running an external generator and writing the files stay with the host.
 
 pub mod error;
+pub mod generate;
 pub mod history;
 pub mod linking;
 pub mod versions;
