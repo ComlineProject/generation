@@ -228,7 +228,14 @@ pub fn plan_links(
                 },
             };
             let package = package.package.clone().unwrap_or_else(|| name.clone());
-            links.linked.insert(name, LinkedPackage { package, source });
+            links.linked.insert(
+                name,
+                LinkedPackage {
+                    package,
+                    source,
+                    alias: None,
+                },
+            );
             continue;
         }
 
@@ -250,6 +257,7 @@ pub fn plan_links(
                         LinkedPackage {
                             package,
                             source: PackageSource::Path(relative(from, &root)),
+                            alias: None,
                         },
                     );
                     let dir = plain(&absolute(&resolved.resolved_path)?);
@@ -278,6 +286,7 @@ pub fn plan_links(
             LinkedPackage {
                 package: package.clone(),
                 source,
+                alias: None,
             },
         );
         links
