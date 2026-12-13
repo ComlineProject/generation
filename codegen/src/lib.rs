@@ -89,9 +89,12 @@ pub struct Generator {
 }
 
 impl Generator {
-    /// How it generates `req`, as it states in its response and emits.
+    /// How it generates `req`, as it states in its response and emits: the
+    /// request's options, the wire mappings the protocols it emits use, and
+    /// its own parts.
     pub fn fingerprint(&self, req: &GenerateRequest) -> fingerprint::Fingerprint {
         let mut parts = fingerprint::options(req, &self.versions);
+        parts.extend(fingerprint::wire(req, &linking::split(req).emitted));
         parts.extend((self.parts)(req));
         fingerprint::Fingerprint::new(self.language, self.api_revision, parts)
     }

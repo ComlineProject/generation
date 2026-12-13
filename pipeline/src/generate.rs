@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use comline_codegen::config::{self, ComlineToml, Overrides};
 use comline_codegen::docs::{self, Topic};
-use comline_codegen::fingerprint::{Fingerprint, Record, RECORD_FILE};
+use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
     self, Description, FileOut, Generated, Provenance, Request, Response,
 };
@@ -117,9 +117,20 @@ pub struct PlannedTarget {
     /// In `lib` mode, the package's root, absolute: what a target linking it
     /// names in [`PlannedTarget::links`].
     pub root: Option<PathBuf>,
-    /// The crates of linked dependencies generated with it, by the name the
-    /// package gives each, and their roots, absolute.
-    pub links: Vec<(String, PathBuf)>,
+    /// The crates of linked dependencies generated with it.
+    pub links: Vec<PlannedLink>,
+}
+
+/// A linked dependency's crate generated with a target.
+#[derive(Debug)]
+pub struct PlannedLink {
+    /// The name the package gives the dependency.
+    pub name: String,
+    /// The crate's root, absolute.
+    pub root: PathBuf,
+    /// The fingerprint the target expects the crate to have
+    /// ([`Fingerprint::for_linked`]), when its generator states one.
+    pub expects: Option<Fingerprint>,
 }
 
 impl PlannedTarget {
@@ -225,17 +236,22 @@ pub fn generate_package(
 /// generator that states no fingerprint is let through.
 fn check_links(plan: &Plan) -> Result<()> {
     for target in &plan.targets {
-        let Some(ours) = target.fingerprint() else {
-            continue;
-        };
-        for (name, root) in &target.links {
+        for PlannedLink {
+            name,
+            root,
+            expects,
+        } in &target.links
+        {
+            let Some(expects) = expects else {
+                continue;
+            };
             let Some(linked) = plan.targets.iter().find(|t| t.root.as_ref() == Some(root)) else {
                 continue;
             };
             let Some(theirs) = linked.fingerprint() else {
                 continue;
             };
-            let differences = ours.differences(theirs);
+            let differences = expects.differences(theirs);
             if !differences.is_empty() {
                 return Err(miette!(
                     "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` would be \
@@ -498,7 +514,11 @@ fn generate_into(
             links: match &linking_here {
                 Some(linking) => to_generate
                     .iter()
-                    .map(|krate| (krate.name.clone(), linking.dir.join(&krate.package)))
+                    .map(|krate| PlannedLink {
+                        name: krate.name.clone(),
+                        root: linking.dir.join(&krate.package),
+                        expects: None,
+                    })
                     .collect(),
                 None => vec![],
             },
@@ -542,6 +562,13 @@ fn generate_into(
             for diagnostic in checks::generation(&request, resolved, connections_doc.as_deref()) {
                 report(host, &t.language, &diagnostic)?;
             }
+            // The wire mappings each linked crate's protocols use, from this
+            // request: what the target expects of it beside its own options.
+            let linked_wire: Vec<_> = planned
+                .links
+                .iter()
+                .map(|link| fingerprint::linked_wire(&request, &link.name))
+                .collect();
             // Both kinds answer the same protocol request, and either
             // response is checked whole - every path, the total size.
             let (who, response) = match &source {
@@ -569,6 +596,9 @@ fn generate_into(
             } = protocol::generated_files(&who, response).map_err(|e| miette!("{e}"))?;
             for diagnostic in diagnostics {
                 host.event(Event::Warning(format!("{who}: {diagnostic}")));
+            }
+            for (link, wire) in planned.links.iter_mut().zip(linked_wire) {
+                link.expects = fingerprint.as_ref().map(|own| own.with_wire(wire));
             }
 
             let files = match mode {
@@ -940,7 +970,15 @@ mod tests {
             root: Some(PathBuf::from(root)),
             links: links
                 .iter()
-                .map(|(name, root)| (name.to_string(), PathBuf::from(root)))
+                .map(|(name, root)| PlannedLink {
+                    name: name.to_string(),
+                    root: PathBuf::from(root),
+                    expects: Some(Fingerprint::new(
+                        "rust",
+                        1,
+                        BTreeMap::from([("external_std".to_string(), "true".to_string())]),
+                    )),
+                })
                 .collect(),
         }
     }
