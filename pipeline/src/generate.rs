@@ -28,6 +28,7 @@ use comline_core::package::build;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
 use comline_core::schema::ir::frozen::schema_ir_hash;
+use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::settings::effective::package_settings;
 use comline_core::settings::SettingsSpans;
 use miette::{miette, Result, WrapErr};
@@ -287,6 +288,56 @@ fn check_links(plan: &Plan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuse `request` when an inlined dependency's schema imports from a
+/// package the dependency depends on (core#345): only a package's own
+/// schemas reach its consumers, so the import names no schema the request
+/// has, and the generator would fail on it without saying why. Resolved as
+/// the generators resolve them: within the dependency first, then as
+/// written, which finds `std`, and a package this one declares too under the
+/// same name.
+fn refuse_missing_imports(request: &GenerateRequest, language: &str) -> Result<()> {
+    let has = |namespace: &str| request.schemas.iter().any(|(n, _)| n == namespace);
+    let mut missing = Vec::new();
+    for (namespace, units) in &request.schemas {
+        let Some(Provenance::Dependency(dependency)) = request.provenance.get(namespace) else {
+            continue;
+        };
+        if request.linked.contains_key(dependency) {
+            continue;
+        }
+        for unit in units {
+            let FrozenUnit::Import(import) = unit else {
+                continue;
+            };
+            let target = match import.path.strip_suffix("::*") {
+                Some(glob) => glob,
+                None => match import.path.rsplit_once("::") {
+                    Some((namespace, _)) => namespace,
+                    None => continue,
+                },
+            };
+            let target = target.strip_prefix("package::").unwrap_or(target);
+            if !has(&format!("{dependency}::{target}")) && !has(target) {
+                missing.push(format!(
+                    "dependency `{dependency}` imports `{}` (in `{namespace}`)",
+                    import.path
+                ));
+            }
+        }
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(miette!(
+        "target `{language}`: {}, from a package it depends on itself. Only a package's own \
+         schemas reach its consumers, so inlined generation has nothing to resolve that against \
+         yet (core#345). Link dependencies instead (`dependencies = \"link\"`), which generates \
+         each from its own package, or declare that package as a dependency of this one too, \
+         under the same name",
+        missing.join("; "),
+    ))
 }
 
 /// Which generator a target runs.
@@ -692,6 +743,7 @@ fn generate_into(
             if let Some(name) = overrides.package_name {
                 request.package.name = name.to_string();
             }
+            refuse_missing_imports(&request, &t.language)?;
             // What there is to know about this target before it generates:
             // what its generator ignores (a built-in one's table is the only
             // one known here), an `async` that does nothing, and the
@@ -1808,5 +1860,53 @@ mod tests {
             notes,
             ["dependencies `common` and `shared` are the same package: the code calls both `common`"]
         );
+    }
+
+    /// core#345: inlined, `shared`'s import from its own dependency `base`
+    /// names no schema the request has. Refused by name, before the generator
+    /// fails on it; resolved once the package declares `base` too.
+    #[test]
+    fn an_inlined_dependencys_import_from_its_own_dependency_is_refused_by_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        named(&dir.join("base"), "base", "0003", &[], "");
+        std::fs::write(
+            dir.join("base/src/units.ids"),
+            "struct Coord {\n    v: u32\n}\n",
+        )
+        .unwrap();
+        named(
+            &dir.join("shared"),
+            "shared",
+            "0002",
+            &[("base", "../base")],
+            "",
+        );
+        std::fs::write(
+            dir.join("shared/src/geo.ids"),
+            "use base::units::Coord\n\nstruct Place {\n    c: Coord\n}\n",
+        )
+        .unwrap();
+        let app = dir.join("app");
+        named(&app, "app", "0001", &[("shared", "../shared")], "");
+
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "dependency `shared` imports `base::units::Coord` (in `shared::geo`), from a package \
+                 it depends on itself"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("dependencies = \"link\""), "{error}");
+
+        named(
+            &app,
+            "app",
+            "0001",
+            &[("base", "../base"), ("shared", "../shared")],
+            "",
+        );
+        plan(&app, &Overrides::default()).unwrap();
     }
 }
