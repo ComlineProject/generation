@@ -15,8 +15,9 @@
 //! A generator states its fingerprint in its response
 //! ([`protocol::Generated::fingerprint`](crate::protocol::Generated)), and
 //! emits [`Fingerprint::hash`] as a constant a consumer checks at compile
-//! time. The CLI writes it into the output, as a [`Record`], with a hash of
-//! every file it wrote, so a later run can compare without generating again.
+//! time. The CLI writes it into the output, as a [`Record`], with the IR hash
+//! of each of the package's schemas and a hash of every file it wrote, so a
+//! package linking it can check it's current without generating it again.
 //!
 //! It only says that two packages differ, and in what. Which of them is
 //! right is the package's and its consumers' (core#348).
@@ -206,10 +207,18 @@ pub const RECORD_FILE: &str = ".comline-generated.toml";
 pub struct Record {
     pub generator: String,
     pub api_revision: u32,
+    /// The generated package's name, as its manifest has it (a crate's
+    /// `name`): what a package linking it names it by.
+    pub package: String,
     /// [`Fingerprint::hex`], for reading at a glance; [`Record::fingerprint`]
     /// is what's compared.
     pub hash: String,
     pub parts: BTreeMap<String, String>,
+    /// The IR hash of each of the package's own schemas, by its canonical
+    /// namespace in the package (`geo`, not `shared::geo`), as `0x` and 16
+    /// hex digits: the `IR_HASH` each generated module has. A schema changed
+    /// since generation no longer matches.
+    pub schemas: BTreeMap<String, String>,
     /// Each file written, by its path in the package, `/`-separated: the
     /// first 8 bytes of its BLAKE3 digest, as hex. A file edited since
     /// generation no longer matches.
@@ -217,17 +226,25 @@ pub struct Record {
 }
 
 impl Record {
-    /// The record of a package generated with `fingerprint`, whose files are
-    /// `files`: each path in the package and its contents.
+    /// The record of the package `package` generated with `fingerprint`
+    /// from schemas with the IR hashes `schemas` (by namespace), whose files
+    /// are `files`: each path in the package and its contents.
     pub fn new<'a>(
         fingerprint: &Fingerprint,
+        package: impl Into<String>,
+        schemas: impl IntoIterator<Item = (String, u64)>,
         files: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     ) -> Self {
         Self {
             generator: fingerprint.generator.clone(),
             api_revision: fingerprint.api_revision,
+            package: package.into(),
             hash: fingerprint.hex(),
             parts: fingerprint.parts.clone(),
+            schemas: schemas
+                .into_iter()
+                .map(|(namespace, hash)| (namespace, format!("{hash:#018x}")))
+                .collect(),
             files: files
                 .into_iter()
                 .map(|(path, contents)| (path.to_string(), file_hash(contents)))
@@ -256,6 +273,36 @@ impl Record {
 
     pub fn from_toml(text: &str) -> Result<Self, toml::de::Error> {
         toml::from_str(text)
+    }
+
+    /// Each recorded file that's missing or no longer has the hash it was
+    /// written with, by its path in the package. `read` gives a file's
+    /// contents by that path, `None` when it can't.
+    pub fn edited(&self, read: impl Fn(&str) -> Option<Vec<u8>>) -> Vec<String> {
+        self.files
+            .iter()
+            .filter(|(path, hash)| {
+                read(path).map(|contents| file_hash(&contents)).as_ref() != Some(*hash)
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    /// Each schema whose IR hash differs from the one recorded, or that only
+    /// one side has, by namespace: what changed since the package was
+    /// generated. `current` is each schema's IR hash now.
+    pub fn out_of_date(&self, current: &BTreeMap<String, u64>) -> Vec<String> {
+        let current: BTreeMap<&String, String> = current
+            .iter()
+            .map(|(namespace, hash)| (namespace, format!("{hash:#018x}")))
+            .collect();
+        let namespaces: BTreeSet<&String> =
+            self.schemas.keys().chain(current.keys().copied()).collect();
+        namespaces
+            .into_iter()
+            .filter(|namespace| self.schemas.get(*namespace) != current.get(namespace))
+            .cloned()
+            .collect()
     }
 }
 
@@ -385,6 +432,8 @@ mod tests {
         let fp = fingerprint(&[("external_std", "true")]);
         let record = Record::new(
             &fp,
+            "app",
+            [("geo".to_string(), 7u64)],
             [
                 ("Cargo.toml", b"[package]".as_slice()),
                 ("src/lib.rs", b"".as_slice()),
@@ -400,6 +449,30 @@ mod tests {
         assert_eq!(read.fingerprint(), fp);
         assert_eq!(read.hash, fp.hex());
         assert_eq!(read.files["Cargo.toml"], file_hash(b"[package]"));
+        assert_eq!(read.package, "app");
+        assert_eq!(read.schemas["geo"], "0x0000000000000007");
+    }
+
+    #[test]
+    fn a_record_says_which_files_were_edited_and_which_schemas_changed() {
+        let record = Record::new(
+            &fingerprint(&[]),
+            "app",
+            [("geo".to_string(), 1u64), ("time".to_string(), 2u64)],
+            [("a.rs", b"a".as_slice()), ("b.rs", b"b".as_slice())],
+        );
+        let on_disk = |path: &str| match path {
+            "a.rs" => Some(b"a".to_vec()),
+            "b.rs" => Some(b"edited".to_vec()),
+            _ => None,
+        };
+        assert_eq!(record.edited(on_disk), ["b.rs"]);
+        assert_eq!(record.edited(|_| None), ["a.rs", "b.rs"], "missing counts");
+
+        let now = BTreeMap::from([("geo".to_string(), 1u64), ("units".to_string(), 3u64)]);
+        assert_eq!(record.out_of_date(&now), ["time", "units"]);
+        let same = BTreeMap::from([("geo".to_string(), 1u64), ("time".to_string(), 2u64)]);
+        assert!(record.out_of_date(&same).is_empty());
     }
 
     fn protocol(name: &str, envelope: &str) -> FrozenUnit {

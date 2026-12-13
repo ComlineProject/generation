@@ -702,6 +702,9 @@ pub struct Overrides<'a> {
     /// crate is generated from its working tree, the version the package
     /// resolved it at.
     pub package_versions: Option<VersionSpec>,
+    /// `--generate-deps`: regenerate a linked path dependency's own crate in
+    /// its directory when it's missing or not current, rather than refusing.
+    pub generate_dependencies: bool,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.

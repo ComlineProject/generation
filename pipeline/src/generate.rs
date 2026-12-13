@@ -24,6 +24,7 @@ use comline_core::diagnostics::{Diagnostic, Severity};
 use comline_core::package::build;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
+use comline_core::schema::ir::frozen::schema_ir_hash;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::settings::effective::package_settings;
 use comline_core::settings::SettingsSpans;
@@ -32,7 +33,8 @@ use miette::{miette, Result, WrapErr};
 use crate::error::core_err;
 use crate::history;
 use crate::linking::{
-    absolute, crate_overrides, drop_own_generators, plan_links, LinkedCrate, Linking, DEPS_DIR,
+    absolute, check_own_output, crate_overrides, drop_own_generators, plan_links, stale_copies,
+    LinkedCrate, Linking, Links, DEPS_DIR,
 };
 use crate::versions::{expand_versions, facts_for, WorkingTree};
 
@@ -92,6 +94,10 @@ pub struct Plan {
     /// In generation order: each of the package's targets, each followed by
     /// the crates of the dependencies it links.
     pub targets: Vec<PlannedTarget>,
+    /// Directories to remove once the files are written: crates under a
+    /// target's `deps/` that this run no longer generates, whose record says
+    /// nothing in them changed since the CLI wrote them.
+    pub removed: Vec<PathBuf>,
 }
 
 impl Plan {
@@ -131,6 +137,9 @@ pub struct PlannedLink {
     /// The fingerprint the target expects the crate to have
     /// ([`Fingerprint::for_linked`]), when its generator states one.
     pub expects: Option<Fingerprint>,
+    /// The fingerprint the crate's record has, for a crate that isn't in
+    /// the plan: a dependency's own, generated before.
+    pub on_disk: Option<Fingerprint>,
 }
 
 impl PlannedTarget {
@@ -240,28 +249,33 @@ fn check_links(plan: &Plan) -> Result<()> {
             name,
             root,
             expects,
+            on_disk,
         } in &target.links
         {
             let Some(expects) = expects else {
                 continue;
             };
-            let Some(linked) = plan.targets.iter().find(|t| t.root.as_ref() == Some(root)) else {
-                continue;
-            };
-            let Some(theirs) = linked.fingerprint() else {
-                continue;
+            let planned = plan.targets.iter().find(|t| t.root.as_ref() == Some(root));
+            let (theirs, generated) = match (planned, on_disk) {
+                (Some(linked), _) => match linked.fingerprint() {
+                    Some(theirs) => (theirs, "would be generated"),
+                    None => continue,
+                },
+                (None, Some(theirs)) => (theirs, "was generated"),
+                (None, None) => continue,
             };
             let differences = expects.differences(theirs);
             if !differences.is_empty() {
+                let dependency_dir = planned.map_or(root, |linked| &linked.package);
                 return Err(miette!(
-                    "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` would be \
-                     generated differently: {}. Linked crates share types, so these must be the same \
-                     in both - set them alike in `{}`'s {}",
+                    "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` {generated} \
+                     differently: {}. Linked crates share types, so these must be the same in both - \
+                     set them alike in `{}`'s {}",
                     target.language,
                     target.package.display(),
                     root.display(),
                     differences.join("; "),
-                    linked.package.display(),
+                    dependency_dir.display(),
                     config::FILE_NAME,
                 ));
             }
@@ -471,7 +485,12 @@ fn generate_into(
                 Some(own_linking.insert(Linking::new(crates.join(DEPS_DIR), t)))
             }
         };
-        let (linked, to_generate) = match &linking_here {
+        let Links {
+            linked,
+            to_generate,
+            own,
+            warnings,
+        } = match &linking_here {
             Some(linking) => {
                 // A path in a manifest is from the crate's root; in `code`
                 // mode, the note's is from `comline.toml`'s directory.
@@ -491,6 +510,49 @@ fn generate_into(
             }
             None => Default::default(),
         };
+        for warning in warnings {
+            host.event(Event::Warning(warning));
+        }
+
+        // A dependency linked to its own crate: current, it's checked against
+        // its record after this target generates; else it's regenerated in
+        // its directory (`--generate-deps`) or refused.
+        let mut own_links = Vec::with_capacity(own.len());
+        let mut to_regenerate = Vec::new();
+        for own in own {
+            match check_own_output(&own, &context) {
+                Ok(record) => own_links.push((own, Some(record.fingerprint()))),
+                Err(why) if overrides.generate_dependencies => {
+                    if let Some(generator) = &own.target.generator {
+                        return Err(miette!(
+                            "dependency `{}`'s crate at `{}` {why}, and its target names the generator \
+                             `{}`, which isn't run from a dependency (cli#191): run `comline generation` \
+                             in `{}`",
+                            own.name,
+                            own.root.display(),
+                            generator.display(),
+                            own.dir.display(),
+                        ));
+                    }
+                    host.event(Event::Note(format!(
+                        "dependency `{}`'s crate at `{}` {why}: generating it there (`--generate-deps`)",
+                        own.name,
+                        own.root.display()
+                    )));
+                    to_regenerate.push(own.dir.clone());
+                    own_links.push((own, None));
+                }
+                Err(why) => {
+                    return Err(miette!(
+                        "dependency `{}`'s crate at `{}` {why}: run `comline generation` in `{}`, \
+                         or pass `--generate-deps`",
+                        own.name,
+                        own.root.display(),
+                        own.dir.display(),
+                    ))
+                }
+            }
+        }
 
         // A given-up guarantee, shown where it's given up.
         if let Some(reason) = &t.validate_on_decode_off {
@@ -518,7 +580,14 @@ fn generate_into(
                         name: krate.name.clone(),
                         root: linking.dir.join(&krate.package),
                         expects: None,
+                        on_disk: None,
                     })
+                    .chain(own_links.into_iter().map(|(own, on_disk)| PlannedLink {
+                        name: own.name,
+                        root: own.root,
+                        expects: None,
+                        on_disk,
+                    }))
                     .collect(),
                 None => vec![],
             },
@@ -568,6 +637,17 @@ fn generate_into(
                 .links
                 .iter()
                 .map(|link| fingerprint::linked_wire(&request, &link.name))
+                .collect();
+            // What the record says it was generated from: the package's own
+            // schemas, each by its IR hash, and the package's name.
+            let record_package = request.package.name.clone();
+            let record_schemas: Vec<(String, u64)> = request
+                .schemas
+                .iter()
+                .filter(|(namespace, _)| {
+                    matches!(request.provenance.get(namespace), Some(Provenance::Own))
+                })
+                .map(|(namespace, units)| (namespace.clone(), schema_ir_hash(units)))
                 .collect();
             // Both kinds answer the same protocol request, and either
             // response is checked whole - every path, the total size.
@@ -643,6 +723,8 @@ fn generate_into(
                     if let Some(fingerprint) = &fingerprint {
                         let record = Record::new(
                             fingerprint,
+                            record_package.as_str(),
+                            record_schemas.iter().cloned(),
                             files
                                 .iter()
                                 .map(|f| (f.path.as_str(), f.contents.as_slice())),
@@ -668,6 +750,32 @@ fn generate_into(
         if let Some(linking) = linking_here {
             for dependency in to_generate {
                 generate_linked(registry, host, linking, dependency, &t.language, plan)?;
+            }
+        }
+        for dir in to_regenerate {
+            let overrides = Overrides {
+                target: Some(&t.language),
+                ..Overrides::default()
+            };
+            generate_into(&dir, &overrides, registry, host, None, plan)
+                .wrap_err_with(|| format!("generating `{}`", dir.display()))?;
+        }
+        // What an earlier run left under this target's `deps/` that this one
+        // doesn't generate.
+        if let Some(linking) = &own_linking {
+            for stale in stale_copies(linking) {
+                let shown = stale.dir.display();
+                if stale.unedited {
+                    host.event(Event::Note(format!(
+                        "removing `{shown}`: this run doesn't generate it"
+                    )));
+                    plan.removed.push(stale.dir);
+                } else {
+                    host.event(Event::Warning(format!(
+                        "`{shown}` is left from an earlier run, and changed since or has no \
+                         `{RECORD_FILE}` to say it didn't: remove it yourself if nothing needs it"
+                    )));
+                }
             }
         }
     }
@@ -978,6 +1086,7 @@ mod tests {
                         1,
                         BTreeMap::from([("external_std".to_string(), "true".to_string())]),
                     )),
+                    on_disk: None,
                 })
                 .collect(),
         }
@@ -990,6 +1099,7 @@ mod tests {
                 planned("/app", &[("shared", "/app/deps/shared")], "true"),
                 planned("/app/deps/shared", &[], "true"),
             ],
+            removed: vec![],
         };
         check_links(&alike).unwrap();
 
@@ -998,12 +1108,146 @@ mod tests {
                 planned("/app", &[("shared", "/app/deps/shared")], "true"),
                 planned("/app/deps/shared", &[], "false"),
             ],
+            removed: vec![],
         };
         let error = check_links(&unlike).unwrap_err().to_string();
         assert!(error.contains("dependency `shared`"), "{error}");
         assert!(
             error.contains("`external_std`: `true` and `false`"),
             "{error}"
+        );
+    }
+
+    /// Every file of `plan` written, and its removals made, as the CLI does.
+    fn write(plan: &Plan) {
+        for file in plan.files() {
+            std::fs::create_dir_all(file.dest.parent().unwrap()).unwrap();
+            std::fs::write(&file.dest, &file.contents).unwrap();
+        }
+        for dir in &plan.removed {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    const LINKED: &str =
+        "[[generate.target]]\nlanguage = \"rust\"\nmode = \"lib\"\ndependencies = \"link\"\n";
+
+    /// `shared`, generating a crate of its own, and `app` depending on it by
+    /// path, both linking. Returns their directories.
+    fn app_and_shared(dir: &Path) -> (PathBuf, PathBuf) {
+        let (app, shared) = (dir.join("app"), dir.join("shared"));
+        package(&shared, LINKED);
+        std::fs::write(
+            shared.join("config.idp"),
+            CONFIG
+                .replace("congregation app", "congregation shared")
+                .replace("0001", "0002"),
+        )
+        .unwrap();
+        package(&app, LINKED);
+        std::fs::write(
+            app.join("config.idp"),
+            format!("{CONFIG}\ndependencies = {{\n    shared = {{ path = \"../shared\" }}\n}}\n"),
+        )
+        .unwrap();
+        (app, shared)
+    }
+
+    fn plan(dir: &Path, overrides: &Overrides) -> Result<Plan> {
+        generate_package(
+            dir,
+            overrides,
+            &registry(per_schema),
+            &mut Recorder::default(),
+        )
+    }
+
+    #[test]
+    fn a_path_dependency_links_to_its_own_current_crate() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        // Not generated yet: refused, saying where to generate it.
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("hasn't been generated"), "{error}");
+        assert!(error.contains("--generate-deps"), "{error}");
+
+        write(&plan(&shared, &Overrides::default()).unwrap());
+        let linked = plan(&app, &Overrides::default()).unwrap();
+        assert_eq!(linked.targets.len(), 1, "no copy of `shared` is planned");
+        let link = &linked.targets[0].links[0];
+        assert_eq!(link.name, "shared");
+        assert_eq!(link.root, absolute(&shared.join("generated/rust")).unwrap());
+        assert!(link.on_disk.is_some(), "checked against its record");
+
+        // A file edited since: refused, naming it.
+        let lib = shared.join("generated/rust/api.rs");
+        std::fs::write(&lib, "// edited\n").unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains("changed since it was generated: `api.rs`"),
+            "{error}"
+        );
+
+        // With `--generate-deps` it's generated again, in place, with the rest.
+        let overrides = Overrides {
+            generate_dependencies: true,
+            ..Overrides::default()
+        };
+        let regenerated = plan(&app, &overrides).unwrap();
+        assert_eq!(regenerated.targets.len(), 2);
+        assert!(regenerated.files().any(|f| f.dest == lib));
+        write(&regenerated);
+
+        // A schema changed since: out of date, naming it.
+        std::fs::write(
+            shared.join("src/api.ids"),
+            "struct Point {\n    y: u32\n}\n",
+        )
+        .unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains("out of date: its schemas `api` changed"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_copy_an_earlier_run_left_is_removed_when_unedited() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        // An earlier run linked `shared` as a copy under `deps/`.
+        std::fs::write(shared.join(config::FILE_NAME), "").unwrap();
+        let copied = plan(&app, &Overrides::default()).unwrap();
+        let copy = absolute(&app.join("generated/rust/deps/shared")).unwrap();
+        assert!(copied
+            .targets
+            .iter()
+            .any(|t| t.root.as_ref() == Some(&copy)));
+        write(&copied);
+
+        // Now `shared` generates a crate of its own, and `app` links to it.
+        std::fs::write(shared.join(config::FILE_NAME), LINKED).unwrap();
+        write(&plan(&shared, &Overrides::default()).unwrap());
+        let linked = plan(&app, &Overrides::default()).unwrap();
+        assert_eq!(linked.removed, [copy.clone()]);
+
+        // Edited, the copy is left, with a warning.
+        std::fs::write(copy.join("api.rs"), "// mine\n").unwrap();
+        let mut host = Recorder::default();
+        let left = generate_package(
+            &app,
+            &Overrides::default(),
+            &registry(per_schema),
+            &mut host,
+        )
+        .unwrap();
+        assert!(left.removed.is_empty());
+        assert!(
+            host.events
+                .iter()
+                .any(|e| e.starts_with("warning") && e.contains("left from an earlier run")),
+            "{:?}",
+            host.events
         );
     }
 }
