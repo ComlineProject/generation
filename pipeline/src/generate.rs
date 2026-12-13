@@ -958,7 +958,8 @@ fn same_crate(
     let shown = format!("{DEPS_DIR}/{}", krate.package);
     if theirs.is_some() && theirs == ours {
         host.event(Event::Note(format!(
-            "dependencies `{first}` (at `{}`) and `{}` (at `{}`) generate the same crate: both link              `{shown}`",
+            "dependencies `{first}` (at `{}`) and `{}` (at `{}`) generate the same crate: both link \
+             `{shown}`",
             source.display(),
             krate.name,
             krate.source.display(),
@@ -966,7 +967,9 @@ fn same_crate(
         return Ok(());
     }
     Err(miette!(
-        "two dependencies would be generated as `{shown}`, and they generate different crates:          `{first}` from `{}`, and `{}` from `{}` - link one of them to a package of its own with          `dependency.<name>` in {}, or inline them (`dependencies = \"inline\"`)",
+        "two dependencies would be generated as `{shown}`, and they generate different crates: \
+         `{first}` from `{}`, and `{}` from `{}` - link one of them to a package of its own with \
+         `dependency.<name>` in {}, or inline them (`dependencies = \"inline\"`)",
         source.display(),
         krate.name,
         krate.source.display(),
@@ -1028,13 +1031,17 @@ fn version_links(
         }
         let Some(dir) = dirs.get(name) else {
             return Err(miette!(
-                "version `{version}` was built against another `{name}` than the working tree's, and                  `{name}` is linked to the crate {} gives (`dependency.{name}`), which can only be                  one of them: generate `{version}` with `dependencies = \"inline\"`",
+                "version `{version}` was built against another `{name}` than the working tree's, and \
+                 `{name}` is linked to the crate {} gives (`dependency.{name}`), which can only be \
+                 one of them: generate `{version}` with `dependencies = \"inline\"`",
                 config::FILE_NAME,
             ));
         };
         let Some(build) = matching_build(dir, &theirs)? else {
             return Err(miette!(
-                "version `{version}` was built against a `{name}` that no build in the history of                  `{}` has, so its crate can't be generated as it was: build `{name}` with those                  schemas, or generate `{version}` with `dependencies = \"inline\"`",
+                "version `{version}` was built against a `{name}` that no build in the history of \
+                 `{}` has, so its crate can't be generated as it was: build `{name}` with those \
+                 schemas, or generate `{version}` with `dependencies = \"inline\"`",
                 dir.display(),
             ));
         };
@@ -1127,7 +1134,8 @@ fn generate_copy(
     // the name.
     if let Claim::Generate(out) = linking.claim(&krate)? {
         host.event(Event::Note(format!(
-            "version `{version}` was built against an older `{name}`: it links a copy of `{name}`              as its build {} had it, `{DEPS_DIR}/{copy}`",
+            "version `{version}` was built against an older `{name}`: it links a copy of `{name}` \
+             as its build {} had it, `{DEPS_DIR}/{copy}`",
             &build[..build.len().min(8)],
         )));
         generate_into(
@@ -1160,7 +1168,7 @@ fn one_name_per_crate(linked: &mut BTreeMap<String, LinkedPackage>) -> Vec<Strin
         match first {
             Some((_, _, code)) => {
                 notes.push(format!(
-                    "dependencies `{code}` and `{name}` are the same package: the code calls both                      `{code}`"
+                    "dependencies `{code}` and `{name}` are the same package: the code calls both `{code}`"
                 ));
                 package.alias = Some(code.clone());
             }
@@ -1640,9 +1648,11 @@ mod tests {
             .current_version
     }
 
-    /// `code` mode, linking, a directory per version.
+    /// `code` mode, linking, a directory per version; `std` referenced, as
+    /// the linked `lib` crates do by default.
     const VERSIONS_LINKED: &str = "[[generate.target]]\nlanguage = \"rust\"\n\
-        dependencies = \"link\"\nlayout = \"{{package_version}}/{{namespace}}.{{ext}}\"\n";
+        dependencies = \"link\"\nexternal_std = true\n\
+        layout = \"{{package_version}}/{{namespace}}.{{ext}}\"\n";
 
     /// `app` built against `shared`, then both changed and built again.
     /// Returns `app`'s versions, old and new, and `shared`'s first.
