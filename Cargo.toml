@@ -5,6 +5,7 @@ members = [
     "conformance",  # comline-conformance — the codegen conformance corpus
     "doc-markdown", # comline-doc-markdown — the official Markdown documentation renderer
     "doc-html",     # comline-doc-html — the official HTML documentation renderer
+    "pipeline",     # comline-codegen-pipeline — generating a package on disk (history, versions, linking)
 ]
 # The per-language generators graduated to their own repos (rollout steps 4–5):
 # `codegen-typescript` → ComlineProject/comline-typescript,
