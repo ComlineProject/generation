@@ -223,7 +223,7 @@ pub fn plan_links(
         if is_path {
             match own_target(&resolved, &t.language) {
                 Some(target) => {
-                    let root = absolute(&target.lib_root())?;
+                    let root = plain(&absolute(&target.lib_root())?);
                     links.linked.insert(
                         name.clone(),
                         LinkedPackage {
@@ -233,7 +233,7 @@ pub fn plan_links(
                     );
                     links.own.push(OwnOutput {
                         name,
-                        dir: resolved.resolved_path,
+                        dir: plain(&absolute(&resolved.resolved_path)?),
                         target,
                         root,
                     });
@@ -390,6 +390,22 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path)
         .into_diagnostic()
         .wrap_err_with(|| format!("`{}` can't be made absolute", path.display()))
+}
+
+/// `path`, absolute, with its `.` and `..` taken out as written, so a
+/// dependency at `../shared` gets the same path its own generation does.
+pub fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
 }
 
 /// The path from the directory `from` to `to`, both absolute, `/`-separated
