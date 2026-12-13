@@ -70,6 +70,14 @@ pub struct Linked<'r> {
     pub namespace: String,
 }
 
+impl Linked<'_> {
+    /// The name the code calls the dependency's package by
+    /// ([`LinkedPackage::code_name`]).
+    pub fn code_name(&self) -> &str {
+        self.package.code_name(self.name)
+    }
+}
+
 /// Whether the schema `namespace` (in either spelling) is a linked
 /// dependency's, and where it is in that dependency's package.
 pub fn linked_namespace<'r>(req: &'r GenerateRequest, namespace: &str) -> Option<Linked<'r>> {
@@ -126,7 +134,7 @@ mod tests {
             linked: linked
                 .iter()
                 .map(|name| {
-                    let package = LinkedPackage { package: format!("{name}-crate"), source: PackageSource::Path(format!("deps/{name}")) };
+                    let package = LinkedPackage { package: format!("{name}-crate"), source: PackageSource::Path(format!("deps/{name}")), alias: None };
                     (name.to_string(), package)
                 })
                 .collect(),

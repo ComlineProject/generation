@@ -164,6 +164,7 @@ fn request_for(
                     let package = LinkedPackage {
                         package: d.to_string(),
                         source: PackageSource::Path(format!("deps/{d}")),
+                        alias: None,
                     };
                     (d.to_string(), package)
                 })

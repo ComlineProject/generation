@@ -520,6 +520,7 @@ mod tests {
             protocol::LinkedPackage {
                 package: "shared".into(),
                 source: protocol::PackageSource::Path("deps/shared".into()),
+                alias: None,
             },
         )]);
         req.wire = BTreeMap::from([

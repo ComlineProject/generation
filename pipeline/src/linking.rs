@@ -19,15 +19,18 @@ use comline_codegen::config::{
     self, ComlineToml, DependencySource, Overrides, ResolvedTarget, VersionSpec,
 };
 use comline_codegen::fingerprint::{Record, RECORD_FILE};
-use comline_codegen::{linking, request, targets};
+use comline_codegen::{linking, protocol, request, targets};
 use comline_codegen::{LinkedPackage, Mode, PackageSource};
 use comline_core::package::config::dependency::{DependencyConfig, DEPS_CACHE_DIR};
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::package::deps::{self, ResolvedDependency};
+use comline_core::schema::ir::frozen::schema_ir_hash;
+use comline_core::schema::ir::frozen::unit::{schema_namespace, FrozenUnit};
 use comline_core::schema::ir::provenance::Provenance;
 use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
 use crate::error::core_err;
+use crate::history;
 
 /// The directory a package's linked dependencies' crates are generated into,
 /// beside its own output: `<crate>/deps/<package>/`.
@@ -35,6 +38,7 @@ pub const DEPS_DIR: &str = "deps";
 
 /// The crates generated for linked dependencies under one directory: a
 /// package's own, and theirs in turn, each once.
+#[derive(Clone)]
 pub struct Linking {
     /// Where each crate goes, as `<dir>/<package>/`.
     pub dir: PathBuf,
@@ -44,8 +48,23 @@ pub struct Linking {
     /// The package's wall-time limit for `generator`.
     pub timeout: Duration,
     /// Each package generated so far, by its crate name, with the directory
-    /// it was generated from.
-    generated: BTreeMap<String, PathBuf>,
+    /// it was generated from and the name the package gave it.
+    generated: BTreeMap<String, (PathBuf, String)>,
+    /// Each copy of a dependency as one of its builds had it (cli#192), by
+    /// the dependency's directory and the build's commit: its crate's name.
+    pub copies: BTreeMap<(PathBuf, String), String>,
+}
+
+/// What [`Linking::claim`] says of a crate.
+pub enum Claim {
+    /// Generate it, into this directory.
+    Generate(String),
+    /// It's generated already, from the same directory.
+    Done,
+    /// Another package was claimed under its name first: from this
+    /// directory, as this dependency name. Only the same crate can share it
+    /// (cli#190).
+    Taken { source: PathBuf, name: String },
 }
 
 /// A linked dependency's crate to generate.
@@ -69,6 +88,7 @@ impl Linking {
             generator: t.generator.clone(),
             timeout: t.timeout,
             generated: BTreeMap::new(),
+            copies: BTreeMap::new(),
         }
     }
 
@@ -77,33 +97,30 @@ impl Linking {
         self.generated.contains_key(package)
     }
 
-    /// Claim `<dir>/<package>/` for `krate`: the directory to generate its
-    /// crate into, as a string a [`crate_overrides`] can take, or `None` when
-    /// the same package was generated there already. Two packages that would
-    /// be generated into one directory are an error.
-    pub fn claim(&mut self, krate: &LinkedCrate) -> Result<Option<String>> {
+    /// Claim `<dir>/<package>/` for `krate`.
+    pub fn claim(&mut self, krate: &LinkedCrate) -> Result<Claim> {
         let source = std::fs::canonicalize(&krate.source).unwrap_or_else(|_| krate.source.clone());
         match self.generated.get(&krate.package) {
-            Some(done) if *done == source => return Ok(None),
-            Some(done) => {
-                return Err(miette!(
-                    "two dependencies would be generated as `{}/{}`: the packages at `{}` and `{}` \
-                     - link one of them to a package of its own with `dependency.<name>` in {}, \
-                     or inline them (`dependencies = \"inline\"`)",
-                    DEPS_DIR,
-                    krate.package,
-                    done.display(),
-                    source.display(),
-                    config::FILE_NAME,
-                ))
+            Some((done, _)) if *done == source => return Ok(Claim::Done),
+            Some((done, name)) => {
+                return Ok(Claim::Taken {
+                    source: done.clone(),
+                    name: name.clone(),
+                })
             }
             None => {}
         }
-        self.generated.insert(krate.package.clone(), source);
+        self.generated
+            .insert(krate.package.clone(), (source, krate.name.clone()));
 
-        let out = self.dir.join(&krate.package);
+        self.out(&krate.package).map(Claim::Generate)
+    }
+
+    /// `<dir>/<package>/`, as a string a [`crate_overrides`] can take.
+    pub fn out(&self, package: &str) -> Result<String> {
+        let out = self.dir.join(package);
         out.to_str()
-            .map(|out| Some(out.to_owned()))
+            .map(str::to_owned)
             .ok_or_else(|| miette!("`{}` isn't a path generation can write to", out.display()))
     }
 }
@@ -156,6 +173,10 @@ pub struct Links {
     pub to_generate: Vec<LinkedCrate>,
     /// The dependencies linked to a crate they generate themselves.
     pub own: Vec<OwnOutput>,
+    /// The directory of each dependency whose crate is generated, its own or
+    /// one under `deps/`, by name: where an older build of it is found
+    /// (cli#192). A crate `comline.toml` gives has none.
+    pub dirs: BTreeMap<String, PathBuf>,
     /// What the run should say: a path dependency that gets a copy.
     pub warnings: Vec<String>,
 }
@@ -231,9 +252,11 @@ pub fn plan_links(
                             source: PackageSource::Path(relative(from, &root)),
                         },
                     );
+                    let dir = plain(&absolute(&resolved.resolved_path)?);
+                    links.dirs.insert(name.clone(), dir.clone());
                     links.own.push(OwnOutput {
                         name,
-                        dir: plain(&absolute(&resolved.resolved_path)?),
+                        dir,
                         target,
                         root,
                     });
@@ -257,6 +280,9 @@ pub fn plan_links(
                 source,
             },
         );
+        links
+            .dirs
+            .insert(name.clone(), plain(&absolute(&resolved.resolved_path)?));
         links.to_generate.push(LinkedCrate {
             name,
             package,
@@ -337,6 +363,53 @@ pub fn check_own_output(
         ));
     }
     Ok(record)
+}
+
+/// The schemas of the dependency `name` among `schemas`, a version's, by
+/// their namespace in the dependency's own package (`geo`, not
+/// `shared::geo`): each one's IR hash as the dependency's own build has it.
+/// What a version's copy of the dependency is compared by.
+pub fn dependency_schemas(
+    schemas: &[(String, Vec<FrozenUnit>)],
+    provenance: &BTreeMap<String, protocol::Provenance>,
+    name: &str,
+) -> BTreeMap<String, u64> {
+    let prefix = format!("{name}::");
+    schemas
+        .iter()
+        .filter(|(namespace, _)| {
+            matches!(provenance.get(namespace), Some(protocol::Provenance::Dependency(d)) if d == name)
+        })
+        .map(|(namespace, units)| {
+            let inner = namespace.strip_prefix(&prefix).unwrap_or(namespace);
+            (inner.to_string(), linking::linked_ir_hash(units, inner))
+        })
+        .collect()
+}
+
+/// The newest build in the history of the package at `dir` whose own
+/// schemas are `schemas` ([`dependency_schemas`]), by its commit hash.
+/// `None` when no build has them, or the package has no history.
+pub fn matching_build(dir: &Path, schemas: &BTreeMap<String, u64>) -> Result<Option<String>> {
+    let Ok(chain) = history::load(dir) else {
+        return Ok(None);
+    };
+    let store = history::open_store(dir)?;
+    for entry in &chain {
+        let stored = history::load_provenance(&store, &entry.commit)?;
+        let own: BTreeMap<String, u64> = history::load_schemas(&store, &entry.commit)?
+            .into_iter()
+            .filter(|units| matches!(stored.of_schema(units), Provenance::Own))
+            .map(|units| {
+                let namespace = schema_namespace(&units).unwrap_or_default().to_string();
+                (namespace, schema_ir_hash(&units))
+            })
+            .collect();
+        if own == *schemas {
+            return Ok(Some(entry.hash.to_hex()));
+        }
+    }
+    Ok(None)
 }
 
 /// A crate under `linking`'s directory that this run doesn't generate: left
@@ -500,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_is_claimed_once_and_a_clash_is_refused() {
+    fn a_crate_is_claimed_once_and_a_clash_says_who_has_it() {
         let dir = tempfile::tempdir().unwrap();
         let (shared, other) = (dir.path().join("shared"), dir.path().join("other"));
         std::fs::create_dir_all(&shared).unwrap();
@@ -512,21 +585,19 @@ mod tests {
         };
 
         let mut linking = Linking::new(dir.path().join("deps"), &target());
-        let out = linking
-            .claim(&krate(&shared))
-            .unwrap()
-            .expect("first claim");
+        let Claim::Generate(out) = linking.claim(&krate(&shared)).unwrap() else {
+            panic!("the first claim generates");
+        };
         assert!(out.ends_with("shared"), "{out}");
-        assert_eq!(
-            linking.claim(&krate(&shared)).unwrap(),
-            None,
+        assert!(
+            matches!(linking.claim(&krate(&shared)).unwrap(), Claim::Done),
             "already generated"
         );
-        let clash = linking.claim(&krate(&other)).unwrap_err().to_string();
-        assert!(
-            clash.starts_with("two dependencies would be generated as `deps/shared`"),
-            "{clash}"
-        );
+        let Claim::Taken { source, name } = linking.claim(&krate(&other)).unwrap() else {
+            panic!("another directory's `shared` is taken");
+        };
+        assert_eq!(source, std::fs::canonicalize(&shared).unwrap());
+        assert_eq!(name, "shared");
     }
 
     #[test]

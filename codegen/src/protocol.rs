@@ -279,10 +279,25 @@ pub struct GenerateRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinkedPackage {
     /// The package's name in its own manifest (a crate's `name`), which the
-    /// manifest entry names; the code refers to it by the dependency's name.
+    /// manifest entry names; the code refers to it by the dependency's name,
+    /// or by `alias`.
     pub package: String,
     /// Where the manifest finds it.
     pub source: PackageSource,
+    /// The name the code and the manifest entry call it by, when it isn't
+    /// the dependency's: a second copy of one dependency, for an older
+    /// version of the package (cli#192), or one crate two dependency names
+    /// reach (cli#190). `None` from a sender that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+}
+
+impl LinkedPackage {
+    /// The name the code calls the package by: `alias`, else `dependency`,
+    /// the name the package gives the dependency.
+    pub fn code_name<'a>(&'a self, dependency: &'a str) -> &'a str {
+        self.alias.as_deref().unwrap_or(dependency)
+    }
 }
 
 /// Where a [`LinkedPackage`] is found, as a manifest entry says.
@@ -1131,6 +1146,7 @@ mod tests {
                 LinkedPackage {
                     package: "localdeps".into(),
                     source: PackageSource::Path("deps/localdeps".into()),
+                    alias: None,
                 },
             )]),
         }

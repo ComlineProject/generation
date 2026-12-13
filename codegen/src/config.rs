@@ -705,6 +705,10 @@ pub struct Overrides<'a> {
     /// `--generate-deps`: regenerate a linked path dependency's own crate in
     /// its directory when it's missing or not current, rather than refusing.
     pub generate_dependencies: bool,
+    /// The generated package's name (a crate's `name`), when it isn't the
+    /// package's own. No flag sets it: it names a second copy of a linked
+    /// dependency's crate, for an older version of the package (cli#192).
+    pub package_name: Option<&'a str>,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
@@ -802,13 +806,10 @@ impl ResolvedTarget {
 
     /// Whether this target can generate `count` package versions at once:
     /// `lib` mode generates one, and in `code` mode each needs its own paths,
-    /// so `layout` has to use `{{package_version}}`.
-    ///
-    /// Nor with `dependencies = "link"`, when any of them has a dependency
-    /// (`with_dependencies`): every version would link to one crate of each
-    /// dependency, generated from the working tree, so an older version's
-    /// code checks for a dependency that crate isn't (cli#192).
-    pub fn check_version_count(&self, count: usize, with_dependencies: bool) -> Result<()> {
+    /// so `layout` has to use `{{package_version}}`. With `dependencies =
+    /// "link"`, each version links the copy of a dependency it was built
+    /// against (cli#192).
+    pub fn check_version_count(&self, count: usize) -> Result<()> {
         if count <= 1 {
             return Ok(());
         }
@@ -816,13 +817,6 @@ impl ResolvedTarget {
             Mode::Lib => Err(miette!(
                 "target `{}`: `lib` mode does not support multiple package versions yet",
                 self.language
-            )),
-            Mode::Code if self.link_dependencies && with_dependencies => Err(miette!(
-                "target `{}` selects {count} versions with `dependencies = \"link\"`, which links \
-                 every version to one crate of each dependency, generated from the working tree - \
-                 an older version's code wouldn't build against it. Use `dependencies = \"inline\"` \
-                 to generate several versions",
-                self.language,
             )),
             Mode::Code if !layout_uses(&self.layout, "package_version") => Err(miette!(
                 "target `{}` selects {count} versions but its `layout` has no \
@@ -2056,36 +2050,28 @@ mod tests {
     #[test]
     fn several_versions_need_code_mode_and_a_package_version_in_the_layout() {
         let lib = target("mode = \"lib\"\n").unwrap();
-        assert!(lib.check_version_count(1, true).is_ok());
+        assert!(lib.check_version_count(1).is_ok());
         assert_eq!(
-            lib.check_version_count(2, false).unwrap_err().to_string(),
+            lib.check_version_count(2).unwrap_err().to_string(),
             "target `rust`: `lib` mode does not support multiple package versions yet"
         );
         assert_eq!(
-            target("").unwrap().check_version_count(3, false).unwrap_err().to_string(),
+            target("").unwrap().check_version_count(3).unwrap_err().to_string(),
             "target `rust` selects 3 versions but its `layout` has no `{{package_version}}` — every \
              version would write to the same paths"
         );
         let versioned = target("layout = \"{{ package_version }}/{{namespace}}.{{ext}}\"\n").unwrap();
-        assert!(versioned.check_version_count(3, true).is_ok());
+        assert!(versioned.check_version_count(3).is_ok());
     }
 
-    /// cli#192: every version would link to the working tree's dependency.
+    /// cli#192: with `dependencies = "link"` too, each version linking the
+    /// copy of a dependency it was built against.
     #[test]
-    fn several_versions_with_linked_dependencies_are_refused() {
+    fn several_versions_can_link_their_dependencies() {
         let linked = target(
             "layout = \"{{package_version}}/{{namespace}}.{{ext}}\"\ndependencies = \"link\"\n",
         )
         .unwrap();
-        assert_eq!(
-            linked.check_version_count(2, true).unwrap_err().to_string(),
-            "target `rust` selects 2 versions with `dependencies = \"link\"`, which links every \
-             version to one crate of each dependency, generated from the working tree - an older \
-             version's code wouldn't build against it. Use `dependencies = \"inline\"` to generate \
-             several versions"
-        );
-        // Nothing to link, or one version: nothing goes wrong.
-        assert!(linked.check_version_count(2, false).is_ok());
-        assert!(linked.check_version_count(1, true).is_ok());
+        assert!(linked.check_version_count(2).is_ok());
     }
 }

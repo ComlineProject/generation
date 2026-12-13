@@ -7,11 +7,11 @@
 //! [`Plan`] of every file, and only once every target and every linked
 //! crate has generated, so a failure leaves nothing half written.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use comline_codegen::config::{self, ComlineToml, Overrides};
+use comline_codegen::config::{self, ComlineToml, Overrides, VersionSpec};
 use comline_codegen::docs::{self, Topic};
 use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
@@ -19,7 +19,10 @@ use comline_codegen::protocol::{
 };
 use comline_codegen::request::{self, Unmapped};
 use comline_codegen::targets::{self, TargetError};
-use comline_codegen::{checks, features, GenerateRequest, Mode, Registry, Resolved, Unresolved};
+use comline_codegen::{
+    checks, features, GenerateRequest, LinkedPackage, Mode, PackageSource, Registry, Resolved,
+    Unresolved,
+};
 use comline_core::diagnostics::{Diagnostic, Severity};
 use comline_core::package::build;
 use comline_core::package::config::ir::context::ProjectContext;
@@ -33,10 +36,11 @@ use miette::{miette, Result, WrapErr};
 use crate::error::core_err;
 use crate::history;
 use crate::linking::{
-    absolute, check_own_output, crate_overrides, drop_own_generators, plan_links, stale_copies,
-    LinkedCrate, Linking, Links, DEPS_DIR,
+    absolute, check_own_output, crate_overrides, dependency_schemas, drop_own_generators,
+    matching_build, plan_links, relative, stale_copies, Claim, LinkedCrate, Linking, Links,
+    DEPS_DIR,
 };
-use crate::versions::{expand_versions, facts_for, WorkingTree};
+use crate::versions::{expand_versions, facts_for, FactsSource, Version, WorkingTree};
 
 /// An external generator, as its host opened and described it.
 pub struct Described {
@@ -70,6 +74,31 @@ pub trait Host {
     /// say) out while dependencies resolve for linking.
     fn quiet(&self) -> bool {
         false
+    }
+}
+
+/// A host that shows nothing: for a generation run only to see what it
+/// generates.
+struct Muted<'h>(&'h mut dyn Host);
+
+impl Host for Muted<'_> {
+    fn describe(&mut self, path: &Path, timeout: Duration) -> Result<Described> {
+        self.0.describe(path, timeout)
+    }
+
+    fn generate(
+        &mut self,
+        path: &Path,
+        timeout: Duration,
+        request: GenerateRequest,
+    ) -> Result<Response> {
+        self.0.generate(path, timeout, request)
+    }
+
+    fn event(&mut self, _: Event) {}
+
+    fn quiet(&self) -> bool {
+        true
     }
 }
 
@@ -464,40 +493,38 @@ fn generate_into(
             config: config_units,
         };
         let versions = expand_versions(&t.versions, work_dir, &live)?;
-        t.check_version_count(
-            versions.len(),
-            versions.iter().any(|v| !v.dependencies.is_empty()),
-        )?;
+        t.check_version_count(versions.len())?;
 
         // Each dependency linked as its own package (`dependencies = "link"`):
         // the ones `comline.toml` points at, and the ones generated here.
         // Those are generated once this target's own output is.
         let mut own_linking = None;
-        let linking_here: Option<&mut Linking> = match (t.link_dependencies, linking.as_deref_mut())
-        {
-            (false, _) => None,
-            (true, Some(outer)) => Some(outer),
-            (true, None) => {
-                let crates = absolute(&match mode {
-                    Mode::Lib => t.lib_root(),
-                    Mode::Code => t.out.join(&t.language),
-                })?;
-                Some(own_linking.insert(Linking::new(crates.join(DEPS_DIR), t)))
-            }
-        };
+        let mut linking_here: Option<&mut Linking> =
+            match (t.link_dependencies, linking.as_deref_mut()) {
+                (false, _) => None,
+                (true, Some(outer)) => Some(outer),
+                (true, None) => {
+                    let crates = absolute(&match mode {
+                        Mode::Lib => t.lib_root(),
+                        Mode::Code => t.out.join(&t.language),
+                    })?;
+                    Some(own_linking.insert(Linking::new(crates.join(DEPS_DIR), t)))
+                }
+            };
+        // A path in a manifest is from the crate's root; in `code` mode, the
+        // note's is from `comline.toml`'s directory.
+        let from = absolute(&match mode {
+            Mode::Lib => t.lib_root(),
+            Mode::Code => work_dir.to_path_buf(),
+        })?;
         let Links {
-            linked,
+            mut linked,
             to_generate,
             own,
+            dirs,
             warnings,
         } = match &linking_here {
             Some(linking) => {
-                // A path in a manifest is from the crate's root; in `code`
-                // mode, the note's is from `comline.toml`'s directory.
-                let from = absolute(&match mode {
-                    Mode::Lib => t.lib_root(),
-                    Mode::Code => work_dir.to_path_buf(),
-                })?;
                 let plan_links = || plan_links(work_dir, &context, t, &from, &linking.dir);
                 if host.quiet() {
                     tracing::subscriber::with_default(
@@ -513,6 +540,52 @@ fn generate_into(
         for warning in warnings {
             host.event(Event::Warning(warning));
         }
+        let mut notes: BTreeSet<String> = one_name_per_crate(&mut linked).into_iter().collect();
+
+        // What each version links: a built one, the copy of each dependency
+        // it was built against (cli#192), generated here.
+        let mut links_of_versions = Vec::with_capacity(versions.len());
+        for gv in &versions {
+            links_of_versions.push(match (&gv.facts, linking_here.as_deref_mut()) {
+                (FactsSource::Commit(_), Some(linking)) => {
+                    let (mut version_linked, copies) = version_links(
+                        Copying {
+                            registry,
+                            host: &mut *host,
+                            linking,
+                            plan: &mut *plan,
+                            language: &t.language,
+                            from: &from,
+                        },
+                        &linked,
+                        &dirs,
+                        gv,
+                        &live,
+                    )?;
+                    notes.extend(one_name_per_crate(&mut version_linked));
+                    (version_linked, copies)
+                }
+                _ => (linked.clone(), vec![]),
+            });
+        }
+        // The dependencies some version links the working tree's crate of:
+        // only those are checked or generated.
+        let working: BTreeSet<&String> = links_of_versions
+            .iter()
+            .flat_map(|(_, copies)| {
+                linked
+                    .keys()
+                    .filter(move |name| !copies.iter().any(|(copy, _)| copy == *name))
+            })
+            .collect();
+        let own: Vec<_> = own
+            .into_iter()
+            .filter(|own| working.contains(&own.name))
+            .collect();
+        let to_generate: Vec<_> = to_generate
+            .into_iter()
+            .filter(|krate| working.contains(&krate.name))
+            .collect();
 
         // A dependency linked to its own crate: current, it's checked against
         // its record after this target generates; else it's regenerated in
@@ -592,12 +665,32 @@ fn generate_into(
                 None => vec![],
             },
         };
-        for gv in &versions {
+        // The crates the working tree links, which a version links unless it
+        // has a copy of its own.
+        let working_roots: Vec<PathBuf> = planned.links.iter().map(|l| l.root.clone()).collect();
+        for (gv, (version_linked, copies)) in versions.iter().zip(links_of_versions) {
+            for (name, root) in &copies {
+                if !planned.links.iter().any(|l| l.root == *root) {
+                    planned.links.push(PlannedLink {
+                        name: name.clone(),
+                        root: root.clone(),
+                        expects: None,
+                        on_disk: None,
+                    });
+                }
+            }
+            // Whether this version links `link`: its copy, or the working
+            // tree's crate where it has none.
+            let links_to = |link: &PlannedLink| match copies.iter().find(|(n, _)| *n == link.name) {
+                Some((_, root)) => *root == link.root,
+                None => working_roots.contains(&link.root),
+            };
+
             let package = gv.package(&context.config.name.value, &declared_wire);
             // The type each wire profile the package uses maps to in this
             // language: comline.toml's mapping, else the declaring package's
             // suggestion. One left with neither is refused here, by name.
-            let mut request = match request::request(&package, t, linked.clone()) {
+            let mut request = match request::request(&package, t, version_linked) {
                 Ok(request) => request,
                 Err(Unmapped { request, error }) => {
                     // A built-in generator's support table is what says why it
@@ -620,6 +713,9 @@ fn generate_into(
             // package's history: only for a package that needs them.
             request.facts = facts_for(work_dir, &context, &request, &gv.facts)
                 .map_err(|e| miette!("target `{}`: {e}", t.language))?;
+            if let Some(name) = overrides.package_name {
+                request.package.name = name.to_string();
+            }
             // What there is to know about this target before it generates:
             // what its generator ignores (a built-in one's table is the only
             // one known here), an `async` that does nothing, and the
@@ -631,12 +727,13 @@ fn generate_into(
             for diagnostic in checks::generation(&request, resolved, connections_doc.as_deref()) {
                 report(host, &t.language, &diagnostic)?;
             }
-            // The wire mappings each linked crate's protocols use, from this
-            // request: what the target expects of it beside its own options.
+            // The wire mappings each crate this version links has its protocols
+            // use, from this request: what the target expects of it beside
+            // its own options.
             let linked_wire: Vec<_> = planned
                 .links
                 .iter()
-                .map(|link| fingerprint::linked_wire(&request, &link.name))
+                .map(|link| links_to(link).then(|| fingerprint::linked_wire(&request, &link.name)))
                 .collect();
             // What the record says it was generated from: the package's own
             // schemas, each by its IR hash, and the package's name.
@@ -678,7 +775,9 @@ fn generate_into(
                 host.event(Event::Warning(format!("{who}: {diagnostic}")));
             }
             for (link, wire) in planned.links.iter_mut().zip(linked_wire) {
-                link.expects = fingerprint.as_ref().map(|own| own.with_wire(wire));
+                if let Some(wire) = wire {
+                    link.expects = fingerprint.as_ref().map(|own| own.with_wire(wire));
+                }
             }
 
             let files = match mode {
@@ -746,6 +845,9 @@ fn generate_into(
             });
         }
         plan.targets.push(planned);
+        for note in notes {
+            host.event(Event::Note(note));
+        }
 
         if let Some(linking) = linking_here {
             for dependency in to_generate {
@@ -794,8 +896,14 @@ fn generate_linked(
     language: &str,
     plan: &mut Plan,
 ) -> Result<()> {
-    let Some(out) = linking.claim(&krate)? else {
-        return Ok(());
+    let out = match linking.claim(&krate)? {
+        Claim::Generate(out) => out,
+        Claim::Done => return Ok(()),
+        Claim::Taken { source, name } => {
+            return same_crate(
+                registry, host, linking, &krate, &source, &name, language, plan,
+            )
+        }
     };
     let overrides = crate_overrides(language, &out);
     generate_into(
@@ -807,6 +915,263 @@ fn generate_linked(
         plan,
     )
     .wrap_err_with(|| format!("generating the crate of dependency `{}`", krate.name))
+}
+
+/// `krate`, whose crate name another package (dependency `first`, at
+/// `source`) has under `linking`'s directory already, linked to that crate
+/// when it generates the same files byte for byte: the same package reached
+/// two ways (cli#190). Refused otherwise: one crate name can't be two.
+#[allow(clippy::too_many_arguments)]
+fn same_crate(
+    registry: &Registry,
+    host: &mut dyn Host,
+    linking: &Linking,
+    krate: &LinkedCrate,
+    source: &Path,
+    first: &str,
+    language: &str,
+    plan: &Plan,
+) -> Result<()> {
+    let out = linking.out(&krate.package)?;
+    let root = absolute(Path::new(&out))?;
+    let theirs = plan
+        .targets
+        .iter()
+        .find(|t| t.root.as_ref() == Some(&root))
+        .map(crate_files);
+    let mut scratch = Plan::default();
+    generate_into(
+        &krate.source,
+        &crate_overrides(language, &out),
+        registry,
+        &mut Muted(host),
+        Some(&mut linking.clone()),
+        &mut scratch,
+    )
+    .wrap_err_with(|| format!("generating the crate of dependency `{}`", krate.name))?;
+    let ours = scratch
+        .targets
+        .iter()
+        .find(|t| t.root.as_ref() == Some(&root))
+        .map(crate_files);
+
+    let shown = format!("{DEPS_DIR}/{}", krate.package);
+    if theirs.is_some() && theirs == ours {
+        host.event(Event::Note(format!(
+            "dependencies `{first}` (at `{}`) and `{}` (at `{}`) generate the same crate: both link              `{shown}`",
+            source.display(),
+            krate.name,
+            krate.source.display(),
+        )));
+        return Ok(());
+    }
+    Err(miette!(
+        "two dependencies would be generated as `{shown}`, and they generate different crates:          `{first}` from `{}`, and `{}` from `{}` - link one of them to a package of its own with          `dependency.<name>` in {}, or inline them (`dependencies = \"inline\"`)",
+        source.display(),
+        krate.name,
+        krate.source.display(),
+        config::FILE_NAME,
+    ))
+}
+
+/// What a lib target's crate is, to compare by: each file's path in the
+/// crate and its contents, without the record, which says when it was
+/// generated from what.
+fn crate_files(target: &PlannedTarget) -> BTreeMap<&str, &[u8]> {
+    target
+        .versions
+        .iter()
+        .flat_map(|v| &v.files)
+        .filter(|f| f.path != RECORD_FILE)
+        .map(|f| (f.path.as_str(), f.contents.as_slice()))
+        .collect()
+}
+
+/// What generating a copy of a dependency's crate needs from its target.
+struct Copying<'a> {
+    registry: &'a Registry,
+    host: &'a mut dyn Host,
+    linking: &'a mut Linking,
+    plan: &'a mut Plan,
+    language: &'a str,
+    /// Where the manifest's paths are written from.
+    from: &'a Path,
+}
+
+/// The packages `gv`, a built version, links its dependencies to: the
+/// working tree's crate (`linked`) for each dependency whose schemas are the
+/// working tree's; else a copy as the dependency's build with its schemas
+/// had it, generated under the target's `deps/` once (cli#192), and called
+/// by a name of its own. Returns them, and each copy's name and root.
+fn version_links(
+    copying: Copying,
+    linked: &BTreeMap<String, LinkedPackage>,
+    dirs: &BTreeMap<String, PathBuf>,
+    gv: &Version,
+    live: &WorkingTree,
+) -> Result<(BTreeMap<String, LinkedPackage>, Vec<(String, PathBuf)>)> {
+    let Copying {
+        registry,
+        host,
+        linking,
+        plan,
+        language,
+        from,
+    } = copying;
+    let version = &gv.package_version;
+    let mut version_linked = linked.clone();
+    let mut copies = Vec::new();
+    for (name, package) in &mut version_linked {
+        let theirs = dependency_schemas(&gv.schemas, &gv.provenance, name);
+        if theirs == dependency_schemas(live.schemas, live.provenance, name) {
+            continue;
+        }
+        let Some(dir) = dirs.get(name) else {
+            return Err(miette!(
+                "version `{version}` was built against another `{name}` than the working tree's, and                  `{name}` is linked to the crate {} gives (`dependency.{name}`), which can only be                  one of them: generate `{version}` with `dependencies = \"inline\"`",
+                config::FILE_NAME,
+            ));
+        };
+        let Some(build) = matching_build(dir, &theirs)? else {
+            return Err(miette!(
+                "version `{version}` was built against a `{name}` that no build in the history of                  `{}` has, so its crate can't be generated as it was: build `{name}` with those                  schemas, or generate `{version}` with `dependencies = \"inline\"`",
+                dir.display(),
+            ));
+        };
+        let key = (dir.clone(), build.clone());
+        let hash = match linking.copies.get(&key) {
+            Some(hash) => hash.clone(),
+            None => {
+                let hash = generate_copy(
+                    registry,
+                    &mut *host,
+                    &mut *linking,
+                    &mut *plan,
+                    name,
+                    &package.package,
+                    dir,
+                    &build,
+                    language,
+                    version,
+                )?;
+                linking.copies.insert(key, hash.clone());
+                hash
+            }
+        };
+        let copy = format!("{}-{hash}", package.package);
+        let root = linking.dir.join(&copy);
+        *package = LinkedPackage {
+            source: PackageSource::Path(relative(from, &root)),
+            alias: Some(format!("{name}_{hash}")),
+            package: copy,
+        };
+        copies.push((name.clone(), root));
+    }
+    Ok((version_linked, copies))
+}
+
+/// Generate the crate of dependency `name` (crate `package`, at `dir`) as
+/// its build `build` had it, under `linking`'s directory, named
+/// `<package>-<hash>` by a hash of what it generates. Returns the hash.
+#[allow(clippy::too_many_arguments)]
+fn generate_copy(
+    registry: &Registry,
+    host: &mut dyn Host,
+    linking: &mut Linking,
+    plan: &mut Plan,
+    name: &str,
+    package: &str,
+    dir: &Path,
+    build: &str,
+    language: &str,
+    version: &str,
+) -> Result<String> {
+    let versions = VersionSpec::List(vec![build.to_string()]);
+    let context = || format!("generating dependency `{name}` as its build {build} had it");
+
+    // Generated once to see what it generates, into a plan of its own and
+    // showing nothing, then for the plan under the name that gives it.
+    let scratch_out = linking.out(&format!("{package}@{build}"))?;
+    let mut scratch = Plan::default();
+    generate_into(
+        dir,
+        &Overrides {
+            package_versions: Some(versions.clone()),
+            ..crate_overrides(language, &scratch_out)
+        },
+        registry,
+        &mut Muted(&mut *host),
+        Some(&mut linking.clone()),
+        &mut scratch,
+    )
+    .wrap_err_with(context)?;
+    let root = absolute(Path::new(&scratch_out))?;
+    let listing: String = scratch
+        .targets
+        .iter()
+        .find(|t| t.root.as_ref() == Some(&root))
+        .map(crate_files)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(path, contents)| format!("{path} {}\n", fingerprint::file_hash(contents)))
+        .collect();
+    let hash = fingerprint::file_hash(listing.as_bytes())[..8].to_string();
+
+    let copy = format!("{package}-{hash}");
+    let krate = LinkedCrate {
+        name: name.to_string(),
+        package: copy.clone(),
+        source: dir.to_path_buf(),
+    };
+    // A crate named by what it generates is the same crate whoever claimed
+    // the name.
+    if let Claim::Generate(out) = linking.claim(&krate)? {
+        host.event(Event::Note(format!(
+            "version `{version}` was built against an older `{name}`: it links a copy of `{name}`              as its build {} had it, `{DEPS_DIR}/{copy}`",
+            &build[..build.len().min(8)],
+        )));
+        generate_into(
+            dir,
+            &Overrides {
+                package_versions: Some(versions),
+                package_name: Some(&copy),
+                ..crate_overrides(language, &out)
+            },
+            registry,
+            host,
+            Some(linking),
+            plan,
+        )
+        .wrap_err_with(context)?;
+    }
+    Ok(hash)
+}
+
+/// One name for each crate `linked` links: a crate two dependency names
+/// reach is called by the first name throughout, as a manifest can't depend
+/// on one package under two (cli#190). Says so for each.
+fn one_name_per_crate(linked: &mut BTreeMap<String, LinkedPackage>) -> Vec<String> {
+    let mut named: Vec<(PackageSource, String, String)> = Vec::new();
+    let mut notes = Vec::new();
+    for (name, package) in linked.iter_mut() {
+        let first = named.iter().find(|(source, crate_name, _)| {
+            *source == package.source && *crate_name == package.package
+        });
+        match first {
+            Some((_, _, code)) => {
+                notes.push(format!(
+                    "dependencies `{code}` and `{name}` are the same package: the code calls both                      `{code}`"
+                ));
+                package.alias = Some(code.clone());
+            }
+            None => named.push((
+                package.source.clone(),
+                package.package.clone(),
+                package.code_name(name).to_string(),
+            )),
+        }
+    }
+    notes
 }
 
 /// One of generation's checks for the target `language`, as the severity its
@@ -1248,6 +1613,216 @@ mod tests {
                 .any(|e| e.starts_with("warning") && e.contains("left from an earlier run")),
             "{:?}",
             host.events
+        );
+    }
+
+    /// A package named `name` (its id ending in `id`) at `dir`, depending by
+    /// path on each of `dependencies`, with `comline_toml`.
+    fn named(dir: &Path, name: &str, id: &str, dependencies: &[(&str, &str)], comline_toml: &str) {
+        package(dir, comline_toml);
+        let mut config = CONFIG
+            .replace("congregation app", &format!("congregation {name}"))
+            .replace("0001", id);
+        if !dependencies.is_empty() {
+            let entries: String = dependencies
+                .iter()
+                .map(|(name, path)| format!("    {name} = {{ path = \"{path}\" }}\n"))
+                .collect();
+            config.push_str(&format!("\ndependencies = {{\n{entries}}}\n"));
+        }
+        std::fs::write(dir.join("config.idp"), config).unwrap();
+    }
+
+    /// Build the package at `dir`: its new version.
+    fn build(dir: &Path) -> String {
+        comline_core::package::build::build(dir)
+            .unwrap()
+            .current_version
+    }
+
+    /// `code` mode, linking, a directory per version.
+    const VERSIONS_LINKED: &str = "[[generate.target]]\nlanguage = \"rust\"\n\
+        dependencies = \"link\"\nlayout = \"{{package_version}}/{{namespace}}.{{ext}}\"\n";
+
+    /// `app` built against `shared`, then both changed and built again.
+    /// Returns `app`'s versions, old and new, and `shared`'s first.
+    fn built_twice(dir: &Path, build_shared_first: bool) -> (PathBuf, [String; 2], Option<String>) {
+        let (app, shared) = (dir.join("app"), dir.join("shared"));
+        named(&shared, "shared", "0002", &[], "");
+        named(
+            &app,
+            "app",
+            "0001",
+            &[("shared", "../shared")],
+            VERSIONS_LINKED,
+        );
+        let shared_first = build_shared_first.then(|| build(&shared));
+        let old = build(&app);
+        std::fs::write(
+            shared.join("src/api.ids"),
+            "struct Point {\n    x: u32\n    y: u32\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("src/other.ids"),
+            "enum Other {\n    One\n    Two\n}\n",
+        )
+        .unwrap();
+        build(&shared);
+        let new = build(&app);
+        assert_ne!(old, new);
+        (app, [old, new], shared_first)
+    }
+
+    /// cli#192: each built version links the `shared` it was built against:
+    /// the newest, the working tree's crate; the older, a copy of `shared` as
+    /// its build then had it, named by what it generates.
+    #[test]
+    fn an_older_version_links_a_copy_of_its_dependency_as_it_was() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, versions, shared_first) = built_twice(temp.path(), true);
+        let overrides = Overrides {
+            package_versions: Some(VersionSpec::List(versions.to_vec())),
+            ..Overrides::default()
+        };
+        let plan = plan(&app, &overrides).unwrap();
+
+        let deps = absolute(&app.join("generated/rust/deps")).unwrap();
+        let under_deps = |root: &PathBuf| root.strip_prefix(&deps).unwrap().display().to_string();
+        let crates: Vec<String> = plan
+            .targets
+            .iter()
+            .filter_map(|t| t.root.as_ref())
+            .map(under_deps)
+            .collect();
+        assert_eq!(crates.len(), 2, "{crates:?}");
+        assert!(crates.contains(&"shared".to_string()), "{crates:?}");
+        let copy = crates
+            .iter()
+            .find(|c| c.starts_with("shared-"))
+            .expect("a copy of `shared`");
+        let copied = plan
+            .targets
+            .iter()
+            .find(|t| t.root.as_ref() == Some(&deps.join(copy)))
+            .unwrap();
+        assert_eq!(
+            Some(&copied.versions[0].package_version),
+            shared_first.as_ref()
+        );
+
+        let target = plan.targets.iter().find(|t| t.package == app).unwrap();
+        let mut links: Vec<(&str, String)> = target
+            .links
+            .iter()
+            .map(|l| (l.name.as_str(), under_deps(&l.root)))
+            .collect();
+        links.sort();
+        assert_eq!(
+            links,
+            [("shared", "shared".to_string()), ("shared", copy.clone())]
+        );
+    }
+
+    /// An older version's dependency as no build of it has it can't be
+    /// generated as it was: refused, saying what to do.
+    #[test]
+    fn an_older_version_whose_dependency_was_never_built_so_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, versions, _) = built_twice(temp.path(), false);
+        let overrides = Overrides {
+            package_versions: Some(VersionSpec::List(versions.to_vec())),
+            ..Overrides::default()
+        };
+        let error = plan(&app, &overrides).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "version `{}` was built against a `shared` that no build in the history of",
+                versions[0]
+            )),
+            "{error}"
+        );
+        assert!(error.contains("dependencies = \"inline\""), "{error}");
+    }
+
+    /// cli#190: one package reached from two directories is linked once when
+    /// both generate the same crate, and refused when they don't.
+    #[test]
+    fn the_same_package_from_two_directories_is_linked_once_if_its_crate_is_the_same() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        named(&dir.join("shared"), "shared", "0002", &[], "");
+        named(&dir.join("vendored"), "shared", "0002", &[], "");
+        named(
+            &dir.join("middle"),
+            "middle",
+            "0003",
+            &[("shared", "../vendored")],
+            "",
+        );
+        let app = dir.join("app");
+        named(
+            &app,
+            "app",
+            "0001",
+            &[("middle", "../middle"), ("shared", "../shared")],
+            LINKED,
+        );
+
+        let mut host = Recorder::default();
+        let linked = generate_package(
+            &app,
+            &Overrides::default(),
+            &registry(per_schema),
+            &mut host,
+        )
+        .unwrap();
+        assert!(
+            host.events
+                .iter()
+                .any(|e| e.starts_with("note") && e.contains("generate the same crate")),
+            "{:?}",
+            host.events
+        );
+        let shared = absolute(&app.join("generated/rust/deps/shared")).unwrap();
+        assert_eq!(
+            linked
+                .targets
+                .iter()
+                .filter(|t| t.root.as_ref() == Some(&shared))
+                .count(),
+            1
+        );
+
+        std::fs::write(
+            dir.join("vendored/src/extra.ids"),
+            "enum Extra {\n    A\n}\n",
+        )
+        .unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("they generate different crates"), "{error}");
+    }
+
+    /// A crate two dependency names reach is called by the first throughout.
+    #[test]
+    fn a_crate_two_names_reach_is_called_by_the_first() {
+        let at = |path: &str| LinkedPackage {
+            package: "shared".into(),
+            source: PackageSource::Path(path.into()),
+            alias: None,
+        };
+        let mut linked = BTreeMap::from([
+            ("common".to_string(), at("deps/shared")),
+            ("other".to_string(), at("../elsewhere")),
+            ("shared".to_string(), at("deps/shared")),
+        ]);
+        let notes = one_name_per_crate(&mut linked);
+        assert_eq!(linked["common"].alias, None);
+        assert_eq!(linked["other"].alias, None);
+        assert_eq!(linked["shared"].alias.as_deref(), Some("common"));
+        assert_eq!(
+            notes,
+            ["dependencies `common` and `shared` are the same package: the code calls both `common`"]
         );
     }
 }
