@@ -8,8 +8,9 @@
 //! doesn't, or when they pin different runtimes (comline-rust#168). A
 //! [`Fingerprint`] is what shapes a generated package's public API, or the
 //! packages it pulls in: the generator, the API revision it states, and
-//! named parts. Every option that goes in one is the same for every package
-//! sharing types, so packages that link each other must have the same one.
+//! named parts. A consumer expects a package it links to have its own
+//! fingerprint, with the wire mappings that package's protocols use in
+//! place of its own ([`Fingerprint::for_linked`]).
 //!
 //! A generator states its fingerprint in its response
 //! ([`protocol::Generated::fingerprint`](crate::protocol::Generated)), and
@@ -20,12 +21,18 @@
 //! It only says that two packages differ, and in what. Which of them is
 //! right is the package's and its consumers' (core#348).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use comline_core::schema::idl::annotations::HANDSHAKE_NONE;
+use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{self, GenerateRequest};
 use crate::versions::{LangVersion, Versions};
+use crate::{connections, linking};
+
+/// The prefix of a wire mapping's part: `wire.<name>`.
+const WIRE: &str = "wire.";
 
 /// What a generated package was generated with that shapes its API or the
 /// packages it pulls in.
@@ -70,6 +77,27 @@ impl Fingerprint {
         format!("{:#018x}", self.hash())
     }
 
+    /// What a consumer generated with `self` expects of the package of its
+    /// linked dependency `dependency`: the same, with the wire mappings that
+    /// dependency's protocols use ([`linked_wire`]) in place of its own. The
+    /// consumer's own protocols may use other wire entries, and declare
+    /// some, which the dependency's package never sees.
+    pub fn for_linked(&self, req: &GenerateRequest, dependency: &str) -> Fingerprint {
+        self.with_wire(linked_wire(req, dependency))
+    }
+
+    /// `self`, with `wire` (as [`wire`] gives it) for its wire mappings.
+    pub fn with_wire(&self, wire: BTreeMap<String, String>) -> Fingerprint {
+        let mut parts: BTreeMap<String, String> = self
+            .parts
+            .iter()
+            .filter(|(name, _)| !name.starts_with(WIRE))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        parts.extend(wire);
+        Fingerprint::new(self.generator.clone(), self.api_revision, parts)
+    }
+
     /// What differs between `self` and `other`, one phrase each, `self`'s
     /// value first: `` `external_std`: `false` and `true` ``. Empty when they
     /// are the same.
@@ -103,19 +131,18 @@ impl Fingerprint {
     }
 }
 
-/// The parts every generator's fingerprint has, from the request: the
-/// version boundary it generates for (not the declared version, as the
+/// The parts every generator's fingerprint has from the request's options:
+/// the version boundary it generates for (not the declared version, as the
 /// output is the same between two boundaries), `external_std`,
-/// `validate_on_decode`, `async_api`, and each wire mapping (`wire.<name>`).
+/// `validate_on_decode` and `async_api`. With the wire mappings its own
+/// protocols use ([`wire`]), it's what [`Generator::fingerprint`] states.
 ///
-/// Every wire mapping the request has goes in, not only the ones its types
-/// use: two packages differing in a mapping neither uses are refused,
-/// rather than one that does being let through.
+/// [`Generator::fingerprint`]: crate::Generator::fingerprint
 pub fn options(req: &GenerateRequest, versions: &Versions) -> BTreeMap<String, String> {
     let boundary = LangVersion::parse(&req.target.version)
         .and_then(|version| versions.boundary_for(&version))
         .unwrap_or(versions.floor);
-    let mut parts = BTreeMap::from([
+    BTreeMap::from([
         ("boundary".to_string(), boundary.to_string()),
         ("external_std".to_string(), req.external_std.to_string()),
         (
@@ -123,13 +150,46 @@ pub fn options(req: &GenerateRequest, versions: &Versions) -> BTreeMap<String, S
             req.validate_on_decode.name().to_string(),
         ),
         ("async_api".to_string(), req.async_api.to_string()),
-    ]);
-    for (name, mapping) in &req.wire {
-        let mapping = serde_json::to_string(mapping)
-            .expect("a wire mapping is strings; encoding it can't fail");
-        parts.insert(format!("wire.{name}"), mapping);
+    ])
+}
+
+/// The mapping of each wire entry the protocols of `schemas` use (their
+/// envelopes and handshakes), as `wire.<name>` parts: the wire types those
+/// protocols are generated against. A package of types alone has none.
+pub fn wire(
+    req: &GenerateRequest,
+    schemas: &[(String, Vec<FrozenUnit>)],
+) -> BTreeMap<String, String> {
+    let mut used = BTreeSet::new();
+    for (_, _, parameters, _) in connections::protocols(schemas) {
+        used.insert(connections::envelope_name(parameters));
+        let handshake = connections::handshake_name(parameters);
+        if handshake != HANDSHAKE_NONE {
+            used.insert(handshake);
+        }
     }
-    parts
+    used.into_iter()
+        .filter_map(|name| {
+            let mapping = req.wire.get(&name)?;
+            let mapping = serde_json::to_string(mapping)
+                .expect("a wire mapping is strings; encoding it can't fail");
+            Some((format!("{WIRE}{name}"), mapping))
+        })
+        .collect()
+}
+
+/// [`wire`] over the schemas of the linked dependency `dependency`: what
+/// its package's own fingerprint has, with the consumer's mappings.
+pub fn linked_wire(req: &GenerateRequest, dependency: &str) -> BTreeMap<String, String> {
+    let schemas: Vec<(String, Vec<FrozenUnit>)> = req
+        .schemas
+        .iter()
+        .filter(|(namespace, _)| {
+            linking::linked_namespace(req, namespace).is_some_and(|l| l.name == dependency)
+        })
+        .cloned()
+        .collect();
+    wire(req, &schemas)
 }
 
 /// A generator's [`Generator::parts`](crate::Generator) when it adds none.
@@ -340,5 +400,82 @@ mod tests {
         assert_eq!(read.fingerprint(), fp);
         assert_eq!(read.hash, fp.hex());
         assert_eq!(read.files["Cargo.toml"], file_hash(b"[package]"));
+    }
+
+    fn protocol(name: &str, envelope: &str) -> FrozenUnit {
+        use comline_core::schema::ir::frozen::unit::ConfigValue;
+        use comline_core::schema::ir::frozen::unit_items;
+        FrozenUnit::Protocol(unit_items::Protocol {
+            docstring: String::new(),
+            parameters: vec![
+                FrozenUnit::Property {
+                    name: "envelope".to_string(),
+                    value: ConfigValue::Str(envelope.to_string()),
+                },
+                FrozenUnit::Property {
+                    name: "handshake".to_string(),
+                    value: ConfigValue::Str("none".to_string()),
+                },
+            ],
+            name: name.to_string(),
+            functions: vec![],
+            span: (0, 0),
+        })
+    }
+
+    fn mapped(type_path: &str) -> protocol::WireMapping {
+        protocol::WireMapping {
+            type_path: type_path.into(),
+            ..Default::default()
+        }
+    }
+
+    /// `app`'s own protocol on JSON-RPC, a linked `shared`'s on
+    /// comline.call@1, and a mapping for a third entry neither uses.
+    fn linking_request() -> GenerateRequest {
+        let mut req = request("1.85.0");
+        req.schemas = vec![
+            ("api".into(), vec![protocol("Api", "jsonrpc@1")]),
+            (
+                "shared::geo".into(),
+                vec![protocol("Geo", "comline.call@1")],
+            ),
+        ];
+        req.dependencies = vec!["shared".into()];
+        req.linked = BTreeMap::from([(
+            "shared".into(),
+            protocol::LinkedPackage {
+                package: "shared".into(),
+                source: protocol::PackageSource::Path("deps/shared".into()),
+            },
+        )]);
+        req.wire = BTreeMap::from([
+            ("jsonrpc@1".into(), mapped("x::JsonRpc")),
+            ("comline.call@1".into(), mapped("x::Call1")),
+            ("comline.call@3".into(), mapped("x::Call3")),
+        ]);
+        req
+    }
+
+    #[test]
+    fn wire_parts_are_the_entries_the_protocols_use() {
+        let req = linking_request();
+        let own = wire(&req, &crate::linking::split(&req).emitted);
+        assert_eq!(own.keys().collect::<Vec<_>>(), ["wire.jsonrpc@1"]);
+        assert!(own["wire.jsonrpc@1"].contains("x::JsonRpc"));
+        let shared = linked_wire(&req, "shared");
+        assert_eq!(shared.keys().collect::<Vec<_>>(), ["wire.comline.call@1"]);
+        assert!(wire(&req, &[]).is_empty(), "types alone use no wire entry");
+    }
+
+    #[test]
+    fn a_consumer_expects_its_own_options_and_the_dependencys_wire() {
+        let req = linking_request();
+        let own = fingerprint(&[("external_std", "true")])
+            .with_wire(wire(&req, &crate::linking::split(&req).emitted));
+        let expected = own.for_linked(&req, "shared");
+        assert_eq!(expected.parts["external_std"], "true");
+        assert!(expected.parts.contains_key("wire.comline.call@1"));
+        assert!(!expected.parts.contains_key("wire.jsonrpc@1"));
     }
 }
