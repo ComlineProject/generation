@@ -16,6 +16,8 @@ comline-core = { git = "https://github.com/ComlineProject/core", rev = "bce5f3af
 eyre = "0.6.8"
 miette = "7"
 thiserror = "2"
+# Keeping core's output out while dependencies resolve, when a host asks.
+tracing = "0.1"
 
 [dev-dependencies]
 tempfile = "3"

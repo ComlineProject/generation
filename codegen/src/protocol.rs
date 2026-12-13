@@ -801,10 +801,264 @@ pub fn serve_stdio(registry: &Registry) -> ExitCode {
     }
 }
 
+/// The most a generator's files may add up to, in bytes: a response over it
+/// is refused whole.
+pub const GENERATED_CAP: usize = 256 * 1024 * 1024;
+
+/// `items` as `a, b, c`, or `none`.
+fn listed<T: std::fmt::Display>(items: impl Iterator<Item = T>) -> String {
+    let all: Vec<String> = items.map(|i| i.to_string()).collect();
+    if all.is_empty() {
+        "none".to_string()
+    } else {
+        all.join(", ")
+    }
+}
+
+/// Whether `description`, from the generator `name`, speaks this protocol
+/// version and reads this IR format: the checks a host makes before sending
+/// it anything else.
+pub fn check_description(name: &str, description: &Description) -> std::result::Result<(), String> {
+    let (min, max) = description.protocols;
+    if !(min..=max).contains(&PROTOCOL_VERSION) {
+        return Err(format!(
+            "generator `{name}` speaks generator protocol {}, and this comline speaks protocol \
+             {PROTOCOL_VERSION}",
+            if min == max {
+                min.to_string()
+            } else {
+                format!("{min} to {max}")
+            },
+        ));
+    }
+    if !description.ir_formats.contains(&IR_FORMAT) {
+        return Err(format!(
+            "generator `{name}` reads IR format {}, and this comline writes IR format {IR_FORMAT}",
+            listed(description.ir_formats.iter()),
+        ));
+    }
+    Ok(())
+}
+
+/// The one language `description`, from the generator `name`, offers: what
+/// a target that names the generator and no language takes.
+pub fn only_language(name: &str, description: &Description) -> std::result::Result<String, String> {
+    let mut ids: Vec<&str> = description
+        .languages
+        .iter()
+        .map(|l| l.id.as_str())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.as_slice() {
+        [one] => Ok(one.to_string()),
+        [] => Err(format!("generator `{name}` describes no languages")),
+        many => Err(format!(
+            "generator `{name}` offers {}: set `language` on its `[[generate.target]]` to pick one",
+            listed(many.iter().map(|l| format!("`{l}`")))
+        )),
+    }
+}
+
+/// The entry of `description`, from the generator `name`, for
+/// `language#version`: the newest floor at or below the version, as the
+/// registry picks among built-ins.
+pub fn select<'d>(
+    name: &str,
+    description: &'d Description,
+    language: &str,
+    version: &str,
+) -> std::result::Result<&'d LanguageInfo, String> {
+    let offered: Vec<&LanguageInfo> = description
+        .languages
+        .iter()
+        .filter(|l| l.id.eq_ignore_ascii_case(language))
+        .collect();
+    if offered.is_empty() {
+        return Err(format!(
+            "generator `{name}` doesn't generate `{language}`; it offers {}",
+            listed(description.languages.iter().map(|l| format!("`{}`", l.id)))
+        ));
+    }
+    let declared = LangVersion::parse(version).ok_or_else(|| {
+        format!("`{language}#{version}`: `{version}` isn't a version - expected dotted numbers, like `1.70.0`")
+    })?;
+    offered
+        .iter()
+        .filter_map(|l| LangVersion::parse(&l.versions.floor).map(|floor| (floor, *l)))
+        .filter(|(floor, _)| *floor <= declared)
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, l)| l)
+        .ok_or_else(|| {
+            format!(
+                "generator `{name}` handles `{language}` from {} on, not `{version}`",
+                listed(offered.iter().map(|l| format!("`{}`", l.versions.floor)))
+            )
+        })
+}
+
+/// Why `path` can't be a generated file's path, if it can't: it must be
+/// relative, `/`-separated and normalized, so it stays under the target's
+/// output directory on every platform.
+pub fn check_path(path: &str) -> std::result::Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("is empty");
+    }
+    if path.contains('\0') {
+        return Err("contains a NUL");
+    }
+    if path.contains('\\') {
+        return Err("contains a `\\` (a generated path is `/`-separated)");
+    }
+    if path.starts_with('/') {
+        return Err("is absolute");
+    }
+    for component in path.split('/') {
+        match component {
+            "" => return Err("has an empty component"),
+            "." | ".." => return Err("isn't normalized (it has a `.` or `..` component)"),
+            c if c.contains(':') => return Err("has a `:` (a drive or stream prefix on Windows)"),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// What `who` (`` generator `x` ``) answered a `Generate` request with, after
+/// every check: an error response, a wrong answer, a bad path or more than
+/// [`GENERATED_CAP`] is refused whole. Its `diagnostics` are for the host to
+/// show.
+pub fn generated_files(who: &str, response: Response) -> std::result::Result<Generated, String> {
+    let generated = match response {
+        Response::Generate(g) => g,
+        Response::Error { message } => return Err(format!("{who}: {message}")),
+        Response::Describe(_) => {
+            return Err(format!("{who} answered `Generate` with a description"))
+        }
+        Response::Render(_) => {
+            return Err(format!(
+                "{who} answered `Generate` with rendered documentation"
+            ))
+        }
+    };
+    let mut total = 0usize;
+    for file in &generated.files {
+        check_path(&file.path).map_err(|why| {
+            format!(
+                "{who} returned the path `{}`, which {why}; nothing was written",
+                file.path.escape_debug()
+            )
+        })?;
+        total = total.saturating_add(file.contents.len());
+    }
+    if total > GENERATED_CAP {
+        return Err(format!(
+            "{who} generated {total} bytes, over the {GENERATED_CAP}-byte limit; nothing was written"
+        ));
+    }
+    Ok(generated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use comline_core::schema::ir::frozen::unit::ConfigValue;
+
+    #[test]
+    fn paths_must_be_relative_and_normalized() {
+        for good in ["a.rs", "a/b.rs", "src/lib.rs", "Cargo.toml", "a-b_c/d.e.ts"] {
+            assert_eq!(check_path(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../../x",
+            "a/./b",
+            "./a",
+            "a//b",
+            "a/",
+            "C:/x",
+            "C:x",
+            "\\\\server\\share\\x",
+            "a\\b",
+            "a\0b",
+            "..",
+            ".",
+        ] {
+            assert!(check_path(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    fn two_floors() -> Description {
+        let mut registry = Registry::new();
+        for floor in ["1.60.0", "1.70.0"] {
+            registry.register(Generator {
+                language: "rust",
+                ext: "rs",
+                generate: |_| Ok(vec![]),
+                support: &[],
+                docs: &[],
+                versions: Versions {
+                    floor,
+                    changes: &[],
+                    verified_up_to: floor,
+                    forward_compatible: true,
+                },
+            });
+        }
+        describe(&registry)
+    }
+
+    #[test]
+    fn a_description_is_selected_from_by_the_newest_floor_at_or_below() {
+        let description = two_floors();
+        assert_eq!(check_description("gen", &description), Ok(()));
+        assert_eq!(only_language("gen", &description), Ok("rust".to_string()));
+        let picked = select("gen", &description, "Rust", "1.75.0").unwrap();
+        assert_eq!(picked.versions.floor, "1.70.0");
+        assert_eq!(
+            select("gen", &description, "rust", "1.50").unwrap_err(),
+            "generator `gen` handles `rust` from `1.60.0`, `1.70.0` on, not `1.50`"
+        );
+        assert_eq!(
+            select("gen", &description, "go", "1.21").unwrap_err(),
+            "generator `gen` doesn't generate `go`; it offers `rust`, `rust`"
+        );
+    }
+
+    #[test]
+    fn a_response_is_refused_whole() {
+        let file = |path: &str| FileOut {
+            path: path.into(),
+            contents: vec![],
+        };
+        let ok = generated_files(
+            "generator `gen`",
+            Response::Generate(Generated {
+                files: vec![file("a.rs")],
+                diagnostics: vec!["note".into()],
+            }),
+        )
+        .unwrap();
+        assert_eq!(ok.diagnostics, ["note"]);
+        assert_eq!(
+            generated_files(
+                "generator `gen`",
+                Response::Generate(Generated {
+                    files: vec![file("a.rs"), file("../x")],
+                    diagnostics: vec![],
+                }),
+            )
+            .unwrap_err(),
+            "generator `gen` returned the path `../x`, which isn't normalized (it has a `.` or `..` \
+             component); nothing was written"
+        );
+        assert_eq!(
+            generated_files("generator `gen`", Response::Error { message: "no".into() }).unwrap_err(),
+            "generator `gen`: no"
+        );
+    }
 
     fn units() -> Vec<FrozenUnit> {
         vec![
