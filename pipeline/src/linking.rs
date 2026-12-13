@@ -2,8 +2,12 @@
 //! (`dependencies = "link"` in `comline.toml`): which package each one is
 //! linked to, and where the crates generated for them go.
 //!
-//! Generating each crate stays with the host: it's the same generation as
-//! the package's own, run again for the dependency's directory with
+//! A path dependency that generates a crate of its own for the language is
+//! linked to that crate ([`OwnOutput`]), checked against the record it was
+//! generated with rather than generated again ([`check_own_output`]). Any
+//! other gets a crate of its own beside the package's output. Generating
+//! each such crate stays with the host: it's the same generation as the
+//! package's own, run again for the dependency's directory with
 //! [`crate_overrides`], and [`Linking`] keeps the crates of one tree from
 //! being generated twice, or two packages into one directory.
 
@@ -14,11 +18,13 @@ use std::time::Duration;
 use comline_codegen::config::{
     self, ComlineToml, DependencySource, Overrides, ResolvedTarget, VersionSpec,
 };
-use comline_codegen::request;
-use comline_codegen::{LinkedPackage, PackageSource};
+use comline_codegen::fingerprint::{Record, RECORD_FILE};
+use comline_codegen::{linking, request, targets};
+use comline_codegen::{LinkedPackage, Mode, PackageSource};
 use comline_core::package::config::dependency::{DependencyConfig, DEPS_CACHE_DIR};
 use comline_core::package::config::ir::context::ProjectContext;
-use comline_core::package::deps;
+use comline_core::package::deps::{self, ResolvedDependency};
+use comline_core::schema::ir::provenance::Provenance;
 use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
 use crate::error::core_err;
@@ -64,6 +70,11 @@ impl Linking {
             timeout: t.timeout,
             generated: BTreeMap::new(),
         }
+    }
+
+    /// Whether `<dir>/<package>/` is a crate this run generates.
+    pub fn claimed(&self, package: &str) -> bool {
+        self.generated.contains_key(package)
     }
 
     /// Claim `<dir>/<package>/` for `krate`: the directory to generate its
@@ -136,10 +147,39 @@ pub fn drop_own_generators(cfg: &mut ComlineToml) -> Vec<String> {
     warnings
 }
 
+/// What [`plan_links`] decides for a target's dependencies.
+#[derive(Debug, Default)]
+pub struct Links {
+    /// Each dependency's package, by the name the package gives it.
+    pub linked: BTreeMap<String, LinkedPackage>,
+    /// The crates to generate under the target's `deps/`.
+    pub to_generate: Vec<LinkedCrate>,
+    /// The dependencies linked to a crate they generate themselves.
+    pub own: Vec<OwnOutput>,
+    /// What the run should say: a path dependency that gets a copy.
+    pub warnings: Vec<String>,
+}
+
+/// A path dependency linked to the crate its own target generates for the
+/// language, rather than to a copy under `deps/`.
+#[derive(Debug)]
+pub struct OwnOutput {
+    /// The name the package gives the dependency.
+    pub name: String,
+    /// The dependency's directory.
+    pub dir: PathBuf,
+    /// Its target that generates the crate.
+    pub target: ResolvedTarget,
+    /// The crate's root, absolute: the target's `lib_root`.
+    pub root: PathBuf,
+}
+
 /// For each dependency the package declares, the package it's linked to,
 /// by the name the package gives it: the one the target's
-/// `dependency.<name>` points at, or else the crate generated for it under
-/// `dir`, which is returned to generate. Paths are written from `from`.
+/// `dependency.<name>` points at; for a path dependency with a target of
+/// its own that a package can link ([`own_target`]), the crate that target
+/// generates; or else the crate generated for it under `dir`, which is
+/// returned to generate. Paths are written from `from`.
 ///
 /// Resolving a dependency fetches a git one into `work_dir`'s cache; core
 /// reports what it does through `tracing`.
@@ -149,13 +189,12 @@ pub fn plan_links(
     t: &ResolvedTarget,
     from: &Path,
     dir: &Path,
-) -> Result<(BTreeMap<String, LinkedPackage>, Vec<LinkedCrate>)> {
+) -> Result<Links> {
     let declared = DependencyConfig::parse_dependencies(&context.config.assignments)
         .map_err(|e| miette!("config.idp's dependencies: {e}"))?;
     let cache_dir = work_dir.join(DEPS_CACHE_DIR);
 
-    let mut linked = BTreeMap::new();
-    let mut to_generate = Vec::new();
+    let mut links = Links::default();
     for (name, dependency) in declared.into_iter().collect::<BTreeMap<_, _>>() {
         if let Some(package) = t.dependency_packages.get(&name) {
             let source = match &package.source {
@@ -168,7 +207,7 @@ pub fn plan_links(
                 },
             };
             let package = package.package.clone().unwrap_or_else(|| name.clone());
-            linked.insert(name, LinkedPackage { package, source });
+            links.linked.insert(name, LinkedPackage { package, source });
             continue;
         }
 
@@ -176,22 +215,174 @@ pub fn plan_links(
             .map_err(|e| core_err(&format!("dependency `{name}` doesn't resolve"), e))?;
         // Its crate's name, as its own generation names it.
         let package = request::package_name(&resolved.context.config.name.value);
+
+        let is_path = matches!(
+            dependency.source,
+            comline_core::package::config::dependency::DependencySource::Path { .. }
+        );
+        if is_path {
+            match own_target(&resolved, &t.language) {
+                Some(target) => {
+                    let root = plain(&absolute(&target.lib_root())?);
+                    links.linked.insert(
+                        name.clone(),
+                        LinkedPackage {
+                            package,
+                            source: PackageSource::Path(relative(from, &root)),
+                        },
+                    );
+                    links.own.push(OwnOutput {
+                        name,
+                        dir: plain(&absolute(&resolved.resolved_path)?),
+                        target,
+                        root,
+                    });
+                    continue;
+                }
+                None => links.warnings.push(format!(
+                    "dependency `{name}` has no `{}` target a package can link (`mode = \"lib\"`, \
+                     `dependencies = \"link\"`, the latest version only) in its {}, so it gets a crate \
+                     of its own under `{DEPS_DIR}/`, whose types won't match another package's copy",
+                    t.language,
+                    config::FILE_NAME,
+                )),
+            }
+        }
+
         let source = PackageSource::Path(relative(from, &dir.join(&package)));
-        linked.insert(
+        links.linked.insert(
             name.clone(),
             LinkedPackage {
                 package: package.clone(),
                 source,
             },
         );
-        to_generate.push(LinkedCrate {
+        links.to_generate.push(LinkedCrate {
             name,
             package,
             source: resolved.resolved_path,
         });
     }
 
-    Ok((linked, to_generate))
+    Ok(links)
+}
+
+/// The target of `dependency`'s own `comline.toml` that generates a crate
+/// for `language` a package can link: `mode = "lib"`, `dependencies =
+/// "link"` (inlining its own dependencies would put their types under it,
+/// where the package's code doesn't look), and the latest version only.
+pub fn own_target(dependency: &ResolvedDependency, language: &str) -> Option<ResolvedTarget> {
+    let dir = &dependency.resolved_path;
+    let cfg = ComlineToml::load(dir).ok()?;
+    let declared = targets::declared(dependency.context.config_frozen.as_deref()?);
+    let overrides = Overrides {
+        target: Some(language),
+        ..Overrides::default()
+    };
+    config::resolve(&cfg, &declared, dir, &overrides)
+        .ok()?
+        .into_iter()
+        .find(|t| t.mode == Mode::Lib && t.link_dependencies && t.versions == VersionSpec::Latest)
+}
+
+/// The record of `own`'s crate, when it's current: it was generated, no file
+/// has been edited since, and the IR hash of each of its schemas is that of
+/// the dependency's schemas as `context` (the package's compile) has them.
+/// Otherwise why not, worded to follow "the crate at `<root>`".
+pub fn check_own_output(
+    own: &OwnOutput,
+    context: &ProjectContext,
+) -> std::result::Result<Record, String> {
+    let text = match std::fs::read_to_string(own.root.join(RECORD_FILE)) {
+        Ok(text) => text,
+        Err(_) => return Err(format!("hasn't been generated (it has no `{RECORD_FILE}`)")),
+    };
+    let record = Record::from_toml(&text)
+        .map_err(|e| format!("has a `{RECORD_FILE}` that doesn't read: {e}"))?;
+
+    let edited = record.edited(|path| std::fs::read(own.root.join(path)).ok());
+    if !edited.is_empty() {
+        return Err(format!(
+            "has files changed since it was generated: {}",
+            listed(&edited)
+        ));
+    }
+
+    let prefix = format!("{}::", own.name);
+    let current: BTreeMap<String, u64> = context
+        .schema_contexts
+        .iter()
+        .filter_map(|schema| {
+            let schema = schema.borrow();
+            let Provenance::Dependency(dependency) = &schema.provenance else {
+                return None;
+            };
+            if *dependency != own.name {
+                return None;
+            }
+            let namespace = schema.namespace_joined();
+            let inner = namespace
+                .strip_prefix(&prefix)
+                .unwrap_or(&namespace)
+                .to_string();
+            let units = schema.frozen_schema.borrow().clone()?;
+            Some((inner.clone(), linking::linked_ir_hash(&units, &inner)))
+        })
+        .collect();
+    let changed = record.out_of_date(&current);
+    if !changed.is_empty() {
+        return Err(format!(
+            "is out of date: its schemas {} changed since it was generated",
+            listed(&changed)
+        ));
+    }
+    Ok(record)
+}
+
+/// A crate under `linking`'s directory that this run doesn't generate: left
+/// from an earlier run, such as a copy of a dependency that now links to a
+/// crate of its own.
+#[derive(Debug)]
+pub struct StaleCopy {
+    pub dir: PathBuf,
+    /// Whether its record says the CLI wrote it and nothing changed since,
+    /// so removing it loses nothing.
+    pub unedited: bool,
+}
+
+/// Every [`StaleCopy`] under `linking`'s directory.
+pub fn stale_copies(linking: &Linking) -> Vec<StaleCopy> {
+    let Ok(entries) = std::fs::read_dir(&linking.dir) else {
+        return vec![];
+    };
+    let mut stale: Vec<StaleCopy> = entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .filter(|entry| !linking.claimed(&entry.file_name().to_string_lossy()))
+        .map(|entry| {
+            let dir = entry.path();
+            let unedited = std::fs::read_to_string(dir.join(RECORD_FILE))
+                .ok()
+                .and_then(|text| Record::from_toml(&text).ok())
+                .is_some_and(|record| {
+                    record
+                        .edited(|path| std::fs::read(dir.join(path)).ok())
+                        .is_empty()
+                });
+            StaleCopy { dir, unedited }
+        })
+        .collect();
+    stale.sort_by(|a, b| a.dir.cmp(&b.dir));
+    stale
+}
+
+/// `items` as `` `a`, `b` ``.
+fn listed(items: &[String]) -> String {
+    items
+        .iter()
+        .map(|i| format!("`{i}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// `path` made absolute against the current directory, as written.
@@ -199,6 +390,22 @@ pub fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path)
         .into_diagnostic()
         .wrap_err_with(|| format!("`{}` can't be made absolute", path.display()))
+}
+
+/// `path`, absolute, with its `.` and `..` taken out as written, so a
+/// dependency at `../shared` gets the same path its own generation does.
+pub fn plain(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                plain.pop();
+            }
+            other => plain.push(other),
+        }
+    }
+    plain
 }
 
 /// The path from the directory `from` to `to`, both absolute, `/`-separated
@@ -242,6 +449,54 @@ mod tests {
         );
         assert_eq!(relative(&app, &app.join("deps").join("base")), "deps/base");
         assert_eq!(relative(&app, &app), ".");
+    }
+
+    #[test]
+    fn a_stale_copy_is_unedited_only_when_its_record_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let deps = dir.path().join("deps");
+        let fingerprint =
+            comline_codegen::fingerprint::Fingerprint::new("rust", 1, BTreeMap::new());
+        for (name, record, contents) in [
+            ("kept", true, "same"),
+            ("edited", true, "changed"),
+            ("bare", false, "same"),
+        ] {
+            let crate_dir = deps.join(name);
+            std::fs::create_dir_all(&crate_dir).unwrap();
+            std::fs::write(crate_dir.join("lib.rs"), contents).unwrap();
+            if record {
+                let record = Record::new(&fingerprint, name, [], [("lib.rs", b"same".as_slice())]);
+                std::fs::write(crate_dir.join(RECORD_FILE), record.to_toml()).unwrap();
+            }
+        }
+
+        let mut linking = Linking::new(deps.clone(), &target());
+        let claimed = LinkedCrate {
+            name: "claimed".into(),
+            package: "claimed".into(),
+            source: dir.path().to_path_buf(),
+        };
+        std::fs::create_dir_all(deps.join("claimed")).unwrap();
+        linking.claim(&claimed).unwrap();
+
+        let stale: Vec<(String, bool)> = stale_copies(&linking)
+            .into_iter()
+            .map(|s| {
+                (
+                    s.dir.file_name().unwrap().to_string_lossy().into_owned(),
+                    s.unedited,
+                )
+            })
+            .collect();
+        assert_eq!(
+            stale,
+            [
+                ("bare".to_string(), false),
+                ("edited".to_string(), false),
+                ("kept".to_string(), true),
+            ]
+        );
     }
 
     #[test]
