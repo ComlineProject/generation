@@ -6,7 +6,9 @@
 //! What needs core's compiler or the package's history stays with the
 //! caller: compiling the schemas and stamping their provenance, and working
 //! out the package's facts, which [`facts_from_core`] then converts.
-//! Everything here builds without it, for wasm too.
+//! Everything here builds without it, for wasm too, except reading a compiled
+//! package's schemas and provenance ([`live_schemas`], [`live_provenance`]),
+//! behind the `compiler` feature.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,6 +37,40 @@ pub fn spec_version(config: &[ConfigUnit]) -> String {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// A compiled package's schemas, by their canonical namespace (`a::b`, as
+/// the IR and the facts have it): what a request for its working tree
+/// generates.
+#[cfg(feature = "compiler")]
+pub fn live_schemas(
+    context: &comline_core::package::config::ir::context::ProjectContext,
+) -> Vec<(String, Vec<FrozenUnit>)> {
+    context
+        .schema_contexts
+        .iter()
+        .filter_map(|schema| {
+            let schema = schema.borrow();
+            let units = schema.frozen_schema.borrow().clone()?;
+            Some((schema.namespace_joined(), units))
+        })
+        .collect()
+}
+
+/// Which package each of a compiled package's schemas came from, as the
+/// compile stamped it, by the same namespace as [`live_schemas`].
+#[cfg(feature = "compiler")]
+pub fn live_provenance(
+    context: &comline_core::package::config::ir::context::ProjectContext,
+) -> BTreeMap<String, Provenance> {
+    context
+        .schema_contexts
+        .iter()
+        .map(|schema| {
+            let schema = schema.borrow();
+            (schema.namespace_joined(), schema.provenance.clone().into())
+        })
+        .collect()
 }
 
 /// The names a package gives the dependencies its schemas come from, by

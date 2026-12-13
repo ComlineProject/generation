@@ -863,6 +863,23 @@ pub fn check_description(name: &str, description: &Description) -> std::result::
     Ok(())
 }
 
+/// What the generator `name` answered a `Describe` request with, after the
+/// checks [`check_description`] makes: an error response or another kind of
+/// answer is refused. The counterpart of [`generated_files`] for `Generate`.
+pub fn description(name: &str, response: Response) -> std::result::Result<Description, String> {
+    let description = match response {
+        Response::Describe(description) => description,
+        Response::Error { message } => {
+            return Err(format!("generator `{name}` refused to describe itself: {message}"))
+        }
+        Response::Generate(_) | Response::Render(_) => {
+            return Err(format!("generator `{name}` answered `Describe` with generated files"))
+        }
+    };
+    check_description(name, &description)?;
+    Ok(description)
+}
+
 /// The one language `description`, from the generator `name`, offers: what
 /// a target that names the generator and no language takes.
 pub fn only_language(name: &str, description: &Description) -> std::result::Result<String, String> {
@@ -1050,6 +1067,39 @@ mod tests {
             select("gen", &description, "go", "1.21").unwrap_err(),
             "generator `gen` doesn't generate `go`; it offers `rust`, `rust`"
         );
+    }
+
+    /// A `Describe` answer: the description, checked; anything else refused.
+    #[test]
+    fn a_description_is_taken_from_a_describe_answer_only() {
+        let description = two_floors();
+        assert_eq!(
+            super::description("gen", Response::Describe(description.clone())),
+            Ok(description.clone())
+        );
+        assert_eq!(
+            super::description(
+                "gen",
+                Response::Error {
+                    message: "no".into()
+                }
+            ),
+            Err("generator `gen` refused to describe itself: no".to_string())
+        );
+        let generated = Response::Generate(Generated {
+            files: vec![],
+            diagnostics: vec![],
+            fingerprint: None,
+        });
+        assert_eq!(
+            super::description("gen", generated),
+            Err("generator `gen` answered `Describe` with generated files".to_string())
+        );
+        let mut old = description;
+        old.protocols = (PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 1);
+        assert!(super::description("gen", Response::Describe(old))
+            .unwrap_err()
+            .contains("speaks generator protocol"));
     }
 
     #[test]
