@@ -128,6 +128,9 @@ pub struct PlannedVersion {
 pub struct PlannedFile {
     /// Where it goes.
     pub dest: PathBuf,
+    /// Its path as the generator gave it, relative to the target's output
+    /// root (`/`-separated, checked).
+    pub path: String,
     /// In `code` mode, the schema it came from (`a/b`); in `lib` mode the
     /// generator lays out a package, and this is `None`.
     pub schema: Option<String>,
@@ -518,6 +521,7 @@ fn generate_into(
                             t.dest_for(&namespace, &ext, &spec_version, &gv.package_version)?;
                         Ok(PlannedFile {
                             dest,
+                            path: f.path,
                             schema: Some(namespace),
                             contents: f.contents,
                         })
@@ -532,6 +536,7 @@ fn generate_into(
                         .into_iter()
                         .map(|f: FileOut| PlannedFile {
                             dest: root.join(f.path_buf()),
+                            path: f.path,
                             schema: None,
                             contents: f.contents,
                         })
