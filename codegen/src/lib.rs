@@ -22,6 +22,7 @@ pub mod naming;
 pub mod protocol;
 pub mod stdlib;
 pub mod symbols;
+pub mod targets;
 pub mod utils;
 pub mod validation;
 pub mod versions;

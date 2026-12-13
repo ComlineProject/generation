@@ -15,14 +15,15 @@
 //! by a test). A new key goes here, with a doc comment - that comment is the
 //! description an editor shows.
 //!
-//! Rendering a target's `layout` into a path stays with the CLI: it needs
-//! core's template engine, which is part of core's `compiler` feature, and
-//! this crate builds without it.
+//! A target's `layout` is rendered here too ([`ResolvedTarget::dest_for`]):
+//! it takes `{{variable}}` placeholders and nothing else, so it needs no
+//! template engine and works wherever this crate does.
 
 use std::path::{Path, PathBuf};
 
 use crate::validation::ValidateOnDecode;
 use crate::versions::LangVersion;
+use crate::Mode;
 use comline_core::schema::idl::annotations;
 use miette::{miette, IntoDiagnostic, Result, WrapErr};
 use schemars::{json_schema, JsonSchema, Schema, SchemaGenerator};
@@ -61,8 +62,8 @@ pub const SCHEMA_ID: &str = "https://comlineproject.github.io/docs/schemas/comli
 /// `code` emits loose source files with no manifest to add anything to - all
 /// a generator can do there is leave a comment naming the dependency line to
 /// write by hand, so inlining stays the honest default.
-fn default_external_std(mode: &str) -> bool {
-    mode == "lib"
+fn default_external_std(mode: Mode) -> bool {
+    mode == Mode::Lib
 }
 
 /// Which package versions to generate bindings for.
@@ -704,9 +705,6 @@ pub struct Overrides<'a> {
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
-///
-/// Its `layout` is rendered into a path by the CLI, which has core's
-/// template engine.
 #[derive(Debug)]
 pub struct ResolvedTarget {
     pub language: String,
@@ -716,8 +714,9 @@ pub struct ResolvedTarget {
     pub timeout: std::time::Duration,
     pub lang_version: String,
     pub out: PathBuf,
+    /// Checked: only [`LAYOUT_VARIABLES`] in `{{variable}}` placeholders.
     pub layout: String,
-    pub mode: String,
+    pub mode: Mode,
     pub versions: VersionSpec,
     /// `lib` mode only — see [`Target::flatten`].
     pub flatten: bool,
@@ -737,6 +736,178 @@ pub struct ResolvedTarget {
     /// [`Generate::wire`] with the target's over them, by canonical
     /// wire entry name.
     pub wire: std::collections::BTreeMap<String, crate::protocol::WireMapping>,
+}
+
+impl ResolvedTarget {
+    /// Where one schema namespace's file goes in `code` mode: `layout`
+    /// rendered, under `out`. `ext` is the generator's file extension (e.g.
+    /// `rs`); `package_version` is the version being generated (empty for an
+    /// unbuilt working tree).
+    pub fn dest_for(
+        &self,
+        namespace: &str,
+        ext: &str,
+        spec_version: &str,
+        package_version: &str,
+    ) -> Result<PathBuf> {
+        let rel = render_layout(&self.layout, |variable| match variable {
+            "language" => &self.language,
+            "namespace" => namespace,
+            "ext" => ext,
+            "lang_version" => &self.lang_version,
+            "spec_version" => spec_version,
+            _ => package_version,
+        })?;
+        Ok(self.out.join(rel))
+    }
+
+    /// Where a `lib` target's crate lands: `<out>/<language>/`, or `out`
+    /// itself with `flatten = true`. The generator owns the layout inside it.
+    pub fn lib_root(&self) -> PathBuf {
+        if self.flatten {
+            self.out.clone()
+        } else {
+            self.out.join(&self.language)
+        }
+    }
+
+    /// Settings that have no effect in this target's mode: a `layout` in
+    /// `lib` mode, `flatten` in `code` mode. One message each.
+    pub fn ignored_settings(&self) -> Vec<String> {
+        let mut ignored = Vec::new();
+        if self.mode == Mode::Lib && self.layout != DEFAULT_LAYOUT {
+            let lands_at = if self.flatten {
+                "<out>/".to_string()
+            } else {
+                format!("<out>/{}/", self.language)
+            };
+            ignored.push(format!(
+                "target `{}`: `layout` (`{}`) has no effect in `lib` mode — the \
+                 crate lands at `{lands_at}`",
+                self.language, self.layout,
+            ));
+        }
+        if self.mode == Mode::Code && self.flatten {
+            ignored.push(format!(
+                "target `{}`: `flatten` has no effect in `code` mode — it only \
+                 changes where a `lib`-mode crate lands",
+                self.language
+            ));
+        }
+        ignored
+    }
+
+    /// Whether this target can generate `count` package versions at once:
+    /// `lib` mode generates one, and in `code` mode each needs its own paths,
+    /// so `layout` has to use `{{package_version}}`.
+    pub fn check_version_count(&self, count: usize) -> Result<()> {
+        if count <= 1 {
+            return Ok(());
+        }
+        match self.mode {
+            Mode::Lib => Err(miette!(
+                "target `{}`: `lib` mode does not support multiple package versions yet",
+                self.language
+            )),
+            Mode::Code if !layout_uses(&self.layout, "package_version") => Err(miette!(
+                "target `{}` selects {count} versions but its `layout` has no \
+                 `{{{{package_version}}}}` — every version would write to the same paths",
+                self.language,
+            )),
+            Mode::Code => Ok(()),
+        }
+    }
+}
+
+/// The variables a `layout` can use, each as `{{variable}}`.
+pub const LAYOUT_VARIABLES: [&str; 6] = [
+    "language",
+    "namespace",
+    "ext",
+    "lang_version",
+    "spec_version",
+    "package_version",
+];
+
+/// A piece of a `layout`: text as written, or one of [`LAYOUT_VARIABLES`].
+enum LayoutPiece<'a> {
+    Text(&'a str),
+    Variable(&'static str),
+}
+
+/// `layout` split into its text and its `{{variable}}` placeholders.
+///
+/// `layout` isn't a template language: a placeholder is one of
+/// [`LAYOUT_VARIABLES`], with optional spaces inside the braces, and
+/// anything else between `{{` and `}}` (`{{#if x}}`, `{{> x}}`,
+/// `{{{x}}}`) is an error, as is an unknown name or a `{{` never closed. A
+/// lone `{` or `}` is text.
+fn parse_layout(layout: &str) -> Result<Vec<LayoutPiece<'_>>> {
+    let mut pieces = Vec::new();
+    let mut rest = layout;
+    while let Some(start) = rest.find("{{") {
+        if start > 0 {
+            pieces.push(LayoutPiece::Text(&rest[..start]));
+        }
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            return Err(miette!("bad `layout` `{layout}`: a `{{{{` is never closed"));
+        };
+        let inner = &after[..end];
+        let name = inner.trim();
+        let Some(variable) = LAYOUT_VARIABLES.iter().find(|v| **v == name) else {
+            let is_name = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            return Err(if is_name {
+                let variables: Vec<String> = LAYOUT_VARIABLES
+                    .iter()
+                    .map(|v| format!("`{{{{{v}}}}}`"))
+                    .collect();
+                miette!(
+                    "bad `layout` `{layout}`: no variable `{name}` - it can use {}",
+                    variables.join(", ")
+                )
+            } else {
+                miette!(
+                    "bad `layout` `{layout}`: `{{{{{inner}}}}}` isn't a placeholder - `layout` only \
+                     takes `{{{{variable}}}}`"
+                )
+            });
+        };
+        pieces.push(LayoutPiece::Variable(variable));
+        rest = &after[end + 2..];
+    }
+    if !rest.is_empty() {
+        pieces.push(LayoutPiece::Text(rest));
+    }
+    Ok(pieces)
+}
+
+/// Check a `layout` as [`resolve`] does, without rendering it: for an editor
+/// checking `comline.toml` as it's typed.
+pub fn check_layout(layout: &str) -> Result<()> {
+    parse_layout(layout).map(|_| ())
+}
+
+/// `layout` with each placeholder replaced by `value(variable)`, in one
+/// pass: a value is written as it is, even one holding `{{`.
+fn render_layout<'v>(layout: &str, value: impl Fn(&str) -> &'v str) -> Result<String> {
+    Ok(parse_layout(layout)?
+        .into_iter()
+        .map(|piece| match piece {
+            LayoutPiece::Text(text) => text,
+            LayoutPiece::Variable(variable) => value(variable),
+        })
+        .collect())
+}
+
+/// Whether `layout` uses `variable`. A bad `layout` uses nothing.
+fn layout_uses(layout: &str, variable: &str) -> bool {
+    parse_layout(layout).is_ok_and(|pieces| {
+        pieces
+            .iter()
+            .any(|p| matches!(p, LayoutPiece::Variable(v) if *v == variable))
+    })
 }
 
 /// Merge `comline.toml`, the congregation's declared languages and CLI flags
@@ -950,19 +1121,31 @@ pub fn resolve(
             &cfg.generate.layout,
             DEFAULT_LAYOUT,
         );
-        let mode = pick(
+        parse_layout(&layout).map_err(|e| miette!("target `{}`: {e}", t.language))?;
+        let mode = match pick(
             ov.mode,
             &env_mode,
             &t.mode,
             &cfg.generate.mode,
             DEFAULT_MODE,
-        );
+        )
+        .as_str()
+        {
+            "code" => Mode::Code,
+            "lib" => Mode::Lib,
+            other => {
+                return Err(miette!(
+                    "target `{}`: mode `{other}` is not supported (available: `code`, `lib`)",
+                    t.language
+                ))
+            }
+        };
         let external_std = pick_bool(
             ov.external_std,
             env_external_std,
             t.external_std,
             cfg.generate.external_std,
-            default_external_std(&mode),
+            default_external_std(mode),
         );
         let dependencies = pick(
             ov.dependencies,
@@ -1733,5 +1916,142 @@ mod tests {
         assert_eq!(merged["jsonrpc@1"].package.as_deref(), Some("mine"));
         assert_eq!(merged["com.acme.cbor@1"].type_path, "section::Cbor");
         assert_eq!(merged["com.acme.cbor@1"].package, None);
+    }
+
+    fn target(fields: &str) -> Result<ResolvedTarget> {
+        let cfg = parse(&format!(
+            "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n{fields}"
+        ));
+        resolve(&cfg, &[], Path::new("/x"), &Overrides::default()).map(|mut t| t.remove(0))
+    }
+
+    #[test]
+    fn the_default_layout_renders_every_variable_it_uses() {
+        let t = target("").unwrap();
+        assert_eq!(
+            t.dest_for("app::chat", "rs", "1", "").unwrap(),
+            Path::new("/x/generated/rust/app::chat.rs")
+        );
+    }
+
+    #[test]
+    fn a_layout_takes_all_six_variables_with_or_without_spaces() {
+        let t = target(
+            "layout = \"{{ language }}-{{lang_version}}/{{spec_version}}/{{package_version}}/\
+             {{namespace}}.{{ext}}\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            t.dest_for("app/chat", "rs", "2", "0.3.0").unwrap(),
+            Path::new("/x/generated/rust-1.85.0/2/0.3.0/app/chat.rs")
+        );
+    }
+
+    /// One pass: a value is never rendered again, and nothing is escaped.
+    #[test]
+    fn a_value_is_written_as_it_is() {
+        let t = target("layout = \"{{namespace}}\"\n").unwrap();
+        assert_eq!(
+            t.dest_for("{{ext}}&<x>", "rs", "", "").unwrap(),
+            Path::new("/x/generated/{{ext}}&<x>")
+        );
+    }
+
+    #[test]
+    fn an_unknown_variable_is_an_error_that_lists_them() {
+        let error = target("layout = \"{{lang}}/{{namespace}}\"\n")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "target `rust`: bad `layout` `{{lang}}/{{namespace}}`: no variable `lang` - it can use \
+             `{{language}}`, `{{namespace}}`, `{{ext}}`, `{{lang_version}}`, `{{spec_version}}`, \
+             `{{package_version}}`"
+        );
+    }
+
+    /// `layout` used to be rendered with Handlebars; its blocks, partials,
+    /// raw output and comments aren't placeholders.
+    #[test]
+    fn handlebars_beyond_a_variable_is_an_error() {
+        for layout in [
+            "{{#if ext}}x{{/if}}",
+            "{{> partial}}",
+            "{{{namespace}}}",
+            "{{! comment }}",
+            "{{namespace.0}}",
+            "{{}}",
+        ] {
+            let error = check_layout(layout).unwrap_err().to_string();
+            assert!(
+                error.ends_with("isn't a placeholder - `layout` only takes `{{variable}}`"),
+                "{layout}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unclosed_placeholder_is_an_error_and_lone_braces_are_text() {
+        assert_eq!(
+            check_layout("{{namespace").unwrap_err().to_string(),
+            "bad `layout` `{{namespace`: a `{{` is never closed"
+        );
+        let t = target("layout = \"{a}/}}{{namespace}}{\"\n").unwrap();
+        assert_eq!(
+            t.dest_for("n", "rs", "", "").unwrap(),
+            Path::new("/x/generated/{a}/}}n{")
+        );
+    }
+
+    #[test]
+    fn the_mode_is_parsed_and_an_unknown_one_named() {
+        assert_eq!(target("mode = \"lib\"\n").unwrap().mode, Mode::Lib);
+        assert_eq!(target("").unwrap().mode, Mode::Code);
+        assert_eq!(
+            target("mode = \"dylib\"\n").unwrap_err().to_string(),
+            "target `rust`: mode `dylib` is not supported (available: `code`, `lib`)"
+        );
+    }
+
+    #[test]
+    fn a_lib_crate_lands_under_the_language_unless_flattened() {
+        let t = target("mode = \"lib\"\n").unwrap();
+        assert_eq!(t.lib_root(), Path::new("/x/generated/rust"));
+        assert!(t.ignored_settings().is_empty());
+        let t = target("mode = \"lib\"\nflatten = true\n").unwrap();
+        assert_eq!(t.lib_root(), Path::new("/x/generated"));
+    }
+
+    #[test]
+    fn settings_the_mode_ignores_are_named() {
+        let t = target("mode = \"lib\"\nlayout = \"{{namespace}}\"\n").unwrap();
+        assert_eq!(
+            t.ignored_settings(),
+            ["target `rust`: `layout` (`{{namespace}}`) has no effect in `lib` mode — the crate \
+              lands at `<out>/rust/`"]
+        );
+        let t = target("flatten = true\n").unwrap();
+        assert_eq!(
+            t.ignored_settings(),
+            ["target `rust`: `flatten` has no effect in `code` mode — it only changes where a \
+              `lib`-mode crate lands"]
+        );
+    }
+
+    #[test]
+    fn several_versions_need_code_mode_and_a_package_version_in_the_layout() {
+        let lib = target("mode = \"lib\"\n").unwrap();
+        assert!(lib.check_version_count(1).is_ok());
+        assert_eq!(
+            lib.check_version_count(2).unwrap_err().to_string(),
+            "target `rust`: `lib` mode does not support multiple package versions yet"
+        );
+        assert_eq!(
+            target("").unwrap().check_version_count(3).unwrap_err().to_string(),
+            "target `rust` selects 3 versions but its `layout` has no `{{package_version}}` — every \
+             version would write to the same paths"
+        );
+        let versioned = target("layout = \"{{ package_version }}/{{namespace}}.{{ext}}\"\n").unwrap();
+        assert!(versioned.check_version_count(3).is_ok());
     }
 }
