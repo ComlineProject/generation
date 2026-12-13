@@ -1648,11 +1648,9 @@ mod tests {
             .current_version
     }
 
-    /// `code` mode, linking, a directory per version; `std` referenced, as
-    /// the linked `lib` crates do by default.
+    /// `code` mode, linking, a directory per version.
     const VERSIONS_LINKED: &str = "[[generate.target]]\nlanguage = \"rust\"\n\
-        dependencies = \"link\"\nexternal_std = true\n\
-        layout = \"{{package_version}}/{{namespace}}.{{ext}}\"\n";
+        dependencies = \"link\"\nlayout = \"{{package_version}}/{{namespace}}.{{ext}}\"\n";
 
     /// `app` built against `shared`, then both changed and built again.
     /// Returns `app`'s versions, old and new, and `shared`'s first.

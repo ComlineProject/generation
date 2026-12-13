@@ -62,8 +62,13 @@ pub const SCHEMA_ID: &str = "https://comlineproject.github.io/docs/schemas/comli
 /// `code` emits loose source files with no manifest to add anything to - all
 /// a generator can do there is leave a comment naming the dependency line to
 /// write by hand, so inlining stays the honest default.
-fn default_external_std(mode: Mode) -> bool {
-    mode == Mode::Lib
+///
+/// Except when it links its dependencies (`link`): their crates are `lib`
+/// crates, referencing `comline_std`, and the package shares their types,
+/// `std`'s among them, so it references it too. Its files name each linked
+/// crate in a comment already; `comline_std` is one more.
+fn default_external_std(mode: Mode, link: bool) -> bool {
+    mode == Mode::Lib || link
 }
 
 /// Which package versions to generate bindings for.
@@ -687,8 +692,8 @@ pub struct Overrides<'a> {
     /// `Some(true)` from `--external-std`, `Some(false)` from
     /// `--no-external-std`, `None` when neither was passed. Both spellings
     /// exist because the default is no longer a fixed `false` - it follows
-    /// the mode (see [`default_external_std`]), so either direction can be
-    /// the one a given run needs to override.
+    /// the mode and `dependencies` (see [`default_external_std`]), so either
+    /// direction can be the one a given run needs to override.
     pub external_std: Option<bool>,
     /// `--validate-on-decode`.
     pub validate_on_decode: Option<&'a str>,
@@ -1149,13 +1154,6 @@ pub fn resolve(
                 ))
             }
         };
-        let external_std = pick_bool(
-            ov.external_std,
-            env_external_std,
-            t.external_std,
-            cfg.generate.external_std,
-            default_external_std(mode),
-        );
         let dependencies = pick(
             ov.dependencies,
             &env_dependencies,
@@ -1169,6 +1167,13 @@ pub fn resolve(
                 t.language
             ));
         }
+        let external_std = pick_bool(
+            ov.external_std,
+            env_external_std,
+            t.external_std,
+            cfg.generate.external_std,
+            default_external_std(mode, dependencies == "link"),
+        );
         let dependency_packages = t
             .dependency_packages
             .iter()
@@ -1505,6 +1510,15 @@ mod tests {
     /// `lib` writes the package manifest, so the generator can add
     /// `comline_std` to it; `code` emits loose files with nowhere to put a
     /// dependency, so inlining stays the honest default there.
+    /// Linked, `code` mode references it too, as the linked crates do: the
+    /// package shares their types.
+    #[test]
+    fn external_std_is_on_in_code_mode_when_dependencies_link() {
+        assert!(target("dependencies = \"link\"\n").unwrap().external_std);
+        assert!(!target("dependencies = \"link\"\nexternal_std = false\n").unwrap().external_std);
+        assert!(!target("dependencies = \"inline\"\n").unwrap().external_std);
+    }
+
     #[test]
     fn external_std_follows_the_mode() {
         for (mode, expected) in [("code", false), ("lib", true)] {
