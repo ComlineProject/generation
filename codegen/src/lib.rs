@@ -20,6 +20,7 @@ pub mod features;
 pub mod modules;
 pub mod naming;
 pub mod protocol;
+pub mod request;
 pub mod stdlib;
 pub mod symbols;
 pub mod targets;
