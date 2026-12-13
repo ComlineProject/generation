@@ -421,6 +421,8 @@ mod tests {
                     forward_compatible: true,
                 },
                 docs: &[],
+                api_revision: 1,
+                parts: crate::fingerprint::no_parts,
             },
             version: LangVersion::parse("1.0.0").unwrap(),
         }

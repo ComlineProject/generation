@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use comline_codegen::config::{self, ComlineToml, Overrides};
 use comline_codegen::docs::{self, Topic};
+use comline_codegen::fingerprint::{Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
     self, Description, FileOut, Generated, Provenance, Request, Response,
 };
@@ -113,6 +114,20 @@ pub struct PlannedTarget {
     pub mode: Mode,
     /// One per package version it generates.
     pub versions: Vec<PlannedVersion>,
+    /// In `lib` mode, the package's root, absolute: what a target linking it
+    /// names in [`PlannedTarget::links`].
+    pub root: Option<PathBuf>,
+    /// The crates of linked dependencies generated with it, by the name the
+    /// package gives each, and their roots, absolute.
+    pub links: Vec<(String, PathBuf)>,
+}
+
+impl PlannedTarget {
+    /// How it was generated, when its generator says: the first version's,
+    /// as a target that links dependencies generates one version.
+    pub fn fingerprint(&self) -> Option<&Fingerprint> {
+        self.versions.first()?.fingerprint.as_ref()
+    }
 }
 
 /// What one package version of a target writes.
@@ -121,6 +136,8 @@ pub struct PlannedVersion {
     /// Empty for a working tree that was never built.
     pub package_version: String,
     pub files: Vec<PlannedFile>,
+    /// How the generator says it generated them (generation#180).
+    pub fingerprint: Option<Fingerprint>,
 }
 
 /// One file to write.
@@ -198,7 +215,43 @@ pub fn generate_package(
 ) -> Result<Plan> {
     let mut plan = Plan::default();
     generate_into(work_dir, overrides, registry, host, None, &mut plan)?;
+    check_links(&plan)?;
     Ok(plan)
+}
+
+/// Refuse a plan where a target and a dependency's crate it links were
+/// generated differently (generation#180): they share types, so what shapes
+/// those types has to be the same in both. Each difference is named. A
+/// generator that states no fingerprint is let through.
+fn check_links(plan: &Plan) -> Result<()> {
+    for target in &plan.targets {
+        let Some(ours) = target.fingerprint() else {
+            continue;
+        };
+        for (name, root) in &target.links {
+            let Some(linked) = plan.targets.iter().find(|t| t.root.as_ref() == Some(root)) else {
+                continue;
+            };
+            let Some(theirs) = linked.fingerprint() else {
+                continue;
+            };
+            let differences = ours.differences(theirs);
+            if !differences.is_empty() {
+                return Err(miette!(
+                    "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` would be \
+                     generated differently: {}. Linked crates share types, so these must be the same \
+                     in both - set them alike in `{}`'s {}",
+                    target.language,
+                    target.package.display(),
+                    root.display(),
+                    differences.join("; "),
+                    linked.package.display(),
+                    config::FILE_NAME,
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Which generator a target runs.
@@ -438,6 +491,17 @@ fn generate_into(
             lang_version: t.lang_version.clone(),
             mode,
             versions: Vec::with_capacity(versions.len()),
+            root: match mode {
+                Mode::Lib => Some(absolute(&t.lib_root())?),
+                Mode::Code => None,
+            },
+            links: match &linking_here {
+                Some(linking) => to_generate
+                    .iter()
+                    .map(|krate| (krate.name.clone(), linking.dir.join(&krate.package)))
+                    .collect(),
+                None => vec![],
+            },
         };
         for gv in &versions {
             let package = gv.package(&context.config.name.value, &declared_wire);
@@ -498,8 +562,11 @@ fn generate_into(
                     (format!("generator `{name}`"), response)
                 }
             };
-            let Generated { files, diagnostics } =
-                protocol::generated_files(&who, response).map_err(|e| miette!("{e}"))?;
+            let Generated {
+                files,
+                diagnostics,
+                fingerprint,
+            } = protocol::generated_files(&who, response).map_err(|e| miette!("{e}"))?;
             for diagnostic in diagnostics {
                 host.event(Event::Warning(format!("{who}: {diagnostic}")));
             }
@@ -532,7 +599,7 @@ fn generate_into(
                 // inside it either way — `layout` itself never applies here.
                 Mode::Lib => {
                     let root = t.lib_root();
-                    files
+                    let mut files: Vec<PlannedFile> = files
                         .into_iter()
                         .map(|f: FileOut| PlannedFile {
                             dest: root.join(f.path_buf()),
@@ -540,12 +607,30 @@ fn generate_into(
                             schema: None,
                             contents: f.contents,
                         })
-                        .collect()
+                        .collect();
+                    // How the package was generated, and what, for a later
+                    // run to compare against without generating it again.
+                    if let Some(fingerprint) = &fingerprint {
+                        let record = Record::new(
+                            fingerprint,
+                            files
+                                .iter()
+                                .map(|f| (f.path.as_str(), f.contents.as_slice())),
+                        );
+                        files.push(PlannedFile {
+                            dest: root.join(RECORD_FILE),
+                            path: RECORD_FILE.to_string(),
+                            schema: None,
+                            contents: record.to_toml().into_bytes(),
+                        });
+                    }
+                    files
                 }
             };
             planned.versions.push(PlannedVersion {
                 package_version: gv.package_version.clone(),
                 files,
+                fingerprint,
             });
         }
         plan.targets.push(planned);
@@ -652,6 +737,8 @@ mod tests {
             generate,
             support: &[],
             docs: &[],
+            api_revision: 1,
+            parts: comline_codegen::fingerprint::no_parts,
             versions: Versions {
                 floor: "1.70.0",
                 changes: &[],
@@ -686,6 +773,7 @@ mod tests {
                     contents: b"// external\n".to_vec(),
                 }],
                 diagnostics: vec!["a note from it".into()],
+                fingerprint: None,
             }))
         }
 
@@ -796,5 +884,88 @@ mod tests {
         .to_string();
         assert_eq!(error, "`rust` generator: refused");
         assert!(!app.join("generated").exists());
+    }
+
+    #[test]
+    fn a_lib_target_records_how_it_was_generated() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package(&app, "[generate]\nmode = \"lib\"\n");
+
+        let plan = generate_package(
+            &app,
+            &Overrides::default(),
+            &registry(per_schema),
+            &mut Recorder::default(),
+        )
+        .unwrap();
+
+        let target = &plan.targets[0];
+        let fingerprint = target.fingerprint().expect("a built-in states one");
+        assert_eq!(fingerprint.generator, "rust");
+        assert_eq!(fingerprint.parts["boundary"], "1.70.0");
+        let record = plan
+            .files()
+            .find(|f| f.path == RECORD_FILE)
+            .expect("a record beside the files");
+        let record = Record::from_toml(std::str::from_utf8(&record.contents).unwrap()).unwrap();
+        assert_eq!(&record.fingerprint(), fingerprint);
+        let mut generated: Vec<&str> = plan
+            .files()
+            .filter(|f| f.path != RECORD_FILE)
+            .map(|f| f.path.as_str())
+            .collect();
+        generated.sort();
+        assert_eq!(
+            record.files.keys().map(String::as_str).collect::<Vec<_>>(),
+            generated
+        );
+    }
+
+    fn planned(root: &str, links: &[(&str, &str)], external_std: &str) -> PlannedTarget {
+        PlannedTarget {
+            package: PathBuf::from(root),
+            language: "rust".into(),
+            lang_version: "1.85.0".into(),
+            mode: Mode::Lib,
+            versions: vec![PlannedVersion {
+                package_version: String::new(),
+                files: vec![],
+                fingerprint: Some(Fingerprint::new(
+                    "rust",
+                    1,
+                    BTreeMap::from([("external_std".to_string(), external_std.to_string())]),
+                )),
+            }],
+            root: Some(PathBuf::from(root)),
+            links: links
+                .iter()
+                .map(|(name, root)| (name.to_string(), PathBuf::from(root)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_linked_crate_generated_differently_is_refused_by_what_differs() {
+        let alike = Plan {
+            targets: vec![
+                planned("/app", &[("shared", "/app/deps/shared")], "true"),
+                planned("/app/deps/shared", &[], "true"),
+            ],
+        };
+        check_links(&alike).unwrap();
+
+        let unlike = Plan {
+            targets: vec![
+                planned("/app", &[("shared", "/app/deps/shared")], "true"),
+                planned("/app/deps/shared", &[], "false"),
+            ],
+        };
+        let error = check_links(&unlike).unwrap_err().to_string();
+        assert!(error.contains("dependency `shared`"), "{error}");
+        assert!(
+            error.contains("`external_std`: `true` and `false`"),
+            "{error}"
+        );
     }
 }
