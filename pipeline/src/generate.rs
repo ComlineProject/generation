@@ -28,7 +28,6 @@ use comline_core::package::build;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
 use comline_core::schema::ir::frozen::schema_ir_hash;
-use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::settings::effective::package_settings;
 use comline_core::settings::SettingsSpans;
 use miette::{miette, Result, WrapErr};
@@ -203,32 +202,9 @@ pub struct PlannedFile {
     pub contents: Vec<u8>,
 }
 
-/// The compiled working-tree schemas, by their canonical namespace (`a::b`,
-/// as the IR and the facts have it).
-pub fn live_schemas(context: &ProjectContext) -> Vec<(String, Vec<FrozenUnit>)> {
-    context
-        .schema_contexts
-        .iter()
-        .filter_map(|sc| {
-            let sc = sc.borrow();
-            let units = sc.frozen_schema.borrow().clone()?;
-            Some((sc.namespace_joined(), units))
-        })
-        .collect()
-}
-
-/// Which package each working-tree schema came from, as the compile stamped
-/// it, by the same namespace.
-pub fn live_provenance(context: &ProjectContext) -> BTreeMap<String, Provenance> {
-    context
-        .schema_contexts
-        .iter()
-        .map(|sc| {
-            let sc = sc.borrow();
-            (sc.namespace_joined(), sc.provenance.clone().into())
-        })
-        .collect()
-}
+/// The compiled working tree's schemas and their provenance: comline-codegen's,
+/// where the playground reads them too.
+pub use comline_codegen::request::{live_provenance, live_schemas};
 
 /// `diagnostic` (a target warning, such as [`targets::UNVERIFIED_VERSION`])
 /// with the package's diagnostics settings applied: `Ok(Some(_))` to show,

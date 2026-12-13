@@ -27,6 +27,13 @@ miette = "7"
 # output, and a test fails when it drifts.
 schemars = "=1.2.3"
 
+[features]
+# `request::live_schemas` and `request::live_provenance`, which read a
+# compiled package, so need core's compiler. Off by default: a generator never
+# compiles, and builds for wasm without it. The pipeline and the playground
+# turn it on.
+compiler = ["comline-core/compiler"]
+
 [dev-dependencies]
 # Checks `comline.toml` documents against the generated schema.
 jsonschema = { version = "=0.58.6", default-features = false }

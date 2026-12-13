@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 description = "Generating a Comline package on disk: its history, the versions a target selects, and the dependencies it links"
 
 [dependencies]
-comline-codegen = { path = "../codegen" }
+comline-codegen = { path = "../codegen", features = ["compiler"] }
 # The compiler and the store (`compiler`, on by default), and resolving a
 # dependency to its directory (`deps`): this crate reads a package on disk,
 # so unlike `comline-codegen` it doesn't build for wasm. Same rev as
