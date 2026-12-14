@@ -305,10 +305,12 @@ pub fn plan_links(
 /// The target of `dependency`'s own `comline.toml` that generates a crate
 /// for `language` a package can link: `mode = "lib"`, `dependencies =
 /// "link"` (inlining its own dependencies would put their types under it,
-/// where the package's code doesn't look), and the latest version only.
+/// where the package's code doesn't look), and the latest version only. A
+/// file in its directory that names another package isn't its own
+/// ([`ComlineToml::load_own`]).
 pub fn own_target(dependency: &ResolvedDependency, language: &str) -> Option<ResolvedTarget> {
     let dir = &dependency.resolved_path;
-    let cfg = ComlineToml::load(dir).ok()?;
+    let cfg = ComlineToml::load_own(dir).ok()??;
     let declared = targets::declared(dependency.context.config_frozen.as_deref()?);
     let overrides = Overrides {
         target: Some(language),

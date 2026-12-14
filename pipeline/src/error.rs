@@ -1,9 +1,9 @@
 //! What a host tells apart in this crate's errors.
 //!
 //! Every function returns a [`miette::Report`]: most failures are a message
-//! to show as it is. The two that are a precondition rather than a failure,
+//! to show as it is. The ones that are a precondition rather than a failure,
 //! which a host may answer differently (`comline` exits 2 for them), are a
-//! [`HistoryError`] inside it.
+//! [`HistoryError`] or a [`ConfigError`] inside it.
 
 use std::path::PathBuf;
 
@@ -20,6 +20,20 @@ pub enum HistoryError {
     /// was changed.
     #[error("{0}")]
     Store(StoreError),
+}
+
+/// No `comline.toml` or package to generate, where a run looked
+/// ([`locate`](crate::locate)).
+#[derive(Debug, thiserror::Error, miette::Diagnostic)]
+pub enum ConfigError {
+    /// Neither file in the directory a run started in, or any above it.
+    #[error("no comline.toml or config.idp in `{}` or above", .0.display())]
+    NotFound(PathBuf),
+
+    /// A `comline.toml` whose package has no `config.idp`: the directory
+    /// its `package` names, or its own when it names none.
+    #[error("`{}` configures the package in `{}`, which has no config.idp", .file.display(), .package.display())]
+    NoPackage { file: PathBuf, package: PathBuf },
 }
 
 /// A `comline-core` error, with `context` in front: a store core refused is

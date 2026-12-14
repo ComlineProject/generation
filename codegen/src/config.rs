@@ -130,6 +130,11 @@ impl<'de> Deserialize<'de> for VersionSpec {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ComlineToml {
+    /// The package this file configures: its directory, relative to this
+    /// file. Unset, it's the directory this file is in. A file that names
+    /// another package belongs to a consumer of it, and keeps its own
+    /// settings in its own tree (docs#217).
+    pub package: Option<PackageRef>,
     /// Code-generation settings: defaults shared by every target, and
     /// `[[generate.target]]` blocks configuring one language each.
     #[serde(default)]
@@ -138,6 +143,34 @@ pub struct ComlineToml {
     /// with which renderer.
     #[serde(default)]
     pub doc: Doc,
+}
+
+/// Where the package a `comline.toml` configures is: `package = "../api"`,
+/// or `package = { path = "../api" }`, the form a git or registry source
+/// will be added to.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PackageRef {
+    /// Its directory, relative to `comline.toml`.
+    Path(String),
+    Table(PackageTable),
+}
+
+/// `package = { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PackageTable {
+    /// Its directory, relative to `comline.toml`.
+    pub path: String,
+}
+
+impl PackageRef {
+    /// The path as written.
+    pub fn path(&self) -> &str {
+        match self {
+            PackageRef::Path(path) | PackageRef::Table(PackageTable { path }) => path,
+        }
+    }
 }
 
 /// Default output root for `comline doc`, relative to `comline.toml`.
@@ -664,14 +697,57 @@ impl ComlineToml {
     pub fn load(work_dir: &Path) -> Result<Self> {
         let path = work_dir.join(FILE_NAME);
         match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to parse `{}`", path.display())),
+            Ok(text) => Self::parse_file(&text, &path),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e)
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to read `{}`", path.display())),
         }
+    }
+
+    /// Load the file at `path`, whatever it's named (`--config`).
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to read `{}`", path.display()))?;
+        Self::parse_file(&text, path)
+    }
+
+    fn parse_file(text: &str, path: &Path) -> Result<Self> {
+        Self::parse(text)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("failed to parse `{}`", path.display()))
+    }
+
+    /// The directory of the package this file configures, for a file in
+    /// `dir`: `package` joined to it, else `dir` itself.
+    pub fn package_dir(&self, dir: &Path) -> PathBuf {
+        match &self.package {
+            Some(package) => dir.join(package.path()),
+            None => dir.to_path_buf(),
+        }
+    }
+
+    /// `<dir>/comline.toml`, when it configures the package in `dir` itself:
+    /// what linking reads of a dependency's own file. `None` with no file, or
+    /// with one that names another package: that file configures the other
+    /// package, for a consumer that lives in `dir`, so it's none of the
+    /// dependency's.
+    pub fn load_own(dir: &Path) -> Result<Option<Self>> {
+        if !dir.join(FILE_NAME).is_file() {
+            return Ok(None);
+        }
+        let cfg = Self::load(dir)?;
+        let own = cfg.package.is_none() || same_dir(&cfg.package_dir(dir), dir);
+        Ok(own.then_some(cfg))
+    }
+}
+
+/// Whether `a` and `b` are one directory, however they're written.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -1432,6 +1508,18 @@ mod tests {
         let resolved = resolve(&cfg, &[], Path::new("/x"), &Overrides::default()).unwrap();
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].language, "rust");
+    }
+
+    #[test]
+    fn a_file_names_its_package_as_a_path_or_a_table() {
+        let dir = Path::new("client");
+        assert_eq!(parse("").package_dir(dir), dir);
+        for written in ["package = \"../api\"", "package = { path = \"../api\" }"] {
+            let cfg = parse(written);
+            assert_eq!(cfg.package.as_ref().map(PackageRef::path), Some("../api"));
+            assert_eq!(cfg.package_dir(dir), dir.join("../api"));
+        }
+        assert!(toml::from_str::<ComlineToml>("package = { path = \"a\", git = \"b\" }").is_err());
     }
 
     #[test]

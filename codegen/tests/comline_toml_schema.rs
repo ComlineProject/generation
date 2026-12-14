@@ -45,6 +45,8 @@ fn as_json(text: &str) -> serde_json::Value {
 /// Every key, in both places it can be written.
 const EVERY_KEY: &str = r#"
 #:schema https://comlineproject.github.io/docs/schemas/comline-toml/0.x.json
+package = { path = "." }
+
 [generate]
 only = ["rust"]
 out = "generated"

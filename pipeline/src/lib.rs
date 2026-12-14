@@ -5,6 +5,8 @@
 //! crate is the part that reads a package from disk around it, for any host
 //! that generates a real package (`comline generation`, a server):
 //!
+//! - [`locate`]: which `comline.toml` a run reads, and the package it
+//!   names.
 //! - [`history`]: the package's build history in `.comline/`, and what each
 //!   build stored.
 //! - [`versions`]: the package versions a target selects
@@ -22,6 +24,7 @@ pub mod error;
 pub mod generate;
 pub mod history;
 pub mod linking;
+pub mod locate;
 pub mod versions;
 
-pub use error::HistoryError;
+pub use error::{ConfigError, HistoryError};
