@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use comline_codegen::config::{self, ComlineToml, Overrides, VersionSpec};
+use comline_codegen::config::{self, Overrides, VersionSpec};
 use comline_codegen::docs::{self, Topic};
 use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
@@ -40,6 +40,7 @@ use crate::linking::{
     matching_build, plan_links, relative, stale_copies, Claim, LinkedCrate, Linking, Links,
     DEPS_DIR,
 };
+use crate::locate::Located;
 use crate::versions::{expand_versions, facts_for, FactsSource, Version, WorkingTree};
 
 /// An external generator, as its host opened and described it.
@@ -144,6 +145,9 @@ impl Plan {
 pub struct PlannedTarget {
     /// The package's directory.
     pub package: PathBuf,
+    /// The directory of the `comline.toml` it was configured by, which its
+    /// paths are from: the package's own, or a consumer's (docs#217).
+    pub config: PathBuf,
     pub language: String,
     pub lang_version: String,
     pub mode: Mode,
@@ -230,17 +234,17 @@ pub fn with_settings(
     Ok((!warnings.is_empty()).then_some(message))
 }
 
-/// Generate the package at `work_dir`, as `comline.toml` and `overrides`
-/// say, with the built-in generators in `registry`: every file each target
-/// writes, nothing written yet.
+/// Generate the package `located` names, as its `comline.toml` and
+/// `overrides` say, with the built-in generators in `registry`: every file
+/// each target writes, nothing written yet.
 pub fn generate_package(
-    work_dir: &Path,
+    located: Located,
     overrides: &Overrides,
     registry: &Registry,
     host: &mut dyn Host,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    generate_into(work_dir, overrides, registry, host, None, &mut plan)?;
+    generate_into(located, overrides, registry, host, None, &mut plan)?;
     check_links(&plan)?;
     Ok(plan)
 }
@@ -272,7 +276,7 @@ fn check_links(plan: &Plan) -> Result<()> {
             };
             let differences = expects.differences(theirs);
             if !differences.is_empty() {
-                let dependency_dir = planned.map_or(root, |linked| &linked.package);
+                let dependency_dir = planned.map_or(root, |linked| &linked.config);
                 return Err(miette!(
                     "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` {generated} \
                      differently: {}. Linked crates share types, so these must be the same in both - \
@@ -354,20 +358,28 @@ enum Source {
 /// package's linked dependencies go, when this package is one of them: its
 /// own go beside it, each package once.
 fn generate_into(
-    work_dir: &Path,
+    located: Located,
     overrides: &Overrides,
     registry: &Registry,
     host: &mut dyn Host,
     mut linking: Option<&mut Linking>,
     plan: &mut Plan,
 ) -> Result<()> {
-    history::ensure_readable(work_dir)?;
-    host.event(Event::Package(work_dir.to_path_buf()));
-
-    let mut cfg = ComlineToml::load(work_dir)?;
+    // The file's paths are from `config_dir`; the package is read from
+    // `package_dir`. The same directory unless a consumer's file names the
+    // package (docs#217).
+    let Located {
+        toml: mut cfg,
+        dir: config_dir,
+        package: package_dir,
+        ..
+    } = located;
+    let (config_dir, package_dir) = (config_dir.as_path(), package_dir.as_path());
+    history::ensure_readable(package_dir)?;
+    host.event(Event::Package(package_dir.to_path_buf()));
 
     host.event(Event::Compiling);
-    let context = build::compile_package(work_dir);
+    let context = build::compile_package(package_dir);
     host.event(Event::Compiled);
 
     let context = context.map_err(|e| core_err("code generation failed", e))?;
@@ -424,13 +436,13 @@ fn generate_into(
                 .timeout
                 .map(Duration::from_secs)
                 .unwrap_or(config::DEFAULT_TIMEOUT);
-            let described = host.describe(&work_dir.join(generator), timeout)?;
+            let described = host.describe(&config_dir.join(generator), timeout)?;
             t.language = protocol::only_language(&described.name, &described.description)
                 .map_err(|e| miette!("{e}"))?;
         }
     }
 
-    let mut resolved_targets = config::resolve(&cfg, &declared, work_dir, overrides)?;
+    let mut resolved_targets = config::resolve(&cfg, &declared, config_dir, overrides)?;
     if let Some(linking) = &linking {
         for t in &mut resolved_targets {
             t.generator = linking.generator.clone();
@@ -519,7 +531,7 @@ fn generate_into(
             provenance: &live_provenance,
             config: config_units,
         };
-        let versions = expand_versions(&t.versions, work_dir, &live)?;
+        let versions = expand_versions(&t.versions, package_dir, &live)?;
         t.check_version_count(versions.len())?;
 
         // Each dependency linked as its own package (`dependencies = "link"`):
@@ -542,7 +554,7 @@ fn generate_into(
         // note's is from `comline.toml`'s directory.
         let from = absolute(&match mode {
             Mode::Lib => t.lib_root(),
-            Mode::Code => work_dir.to_path_buf(),
+            Mode::Code => config_dir.to_path_buf(),
         })?;
         let Links {
             mut linked,
@@ -552,7 +564,7 @@ fn generate_into(
             warnings,
         } = match &linking_here {
             Some(linking) => {
-                let plan_links = || plan_links(work_dir, &context, t, &from, &linking.dir);
+                let plan_links = || plan_links(package_dir, &context, t, &from, &linking.dir);
                 if host.quiet() {
                     tracing::subscriber::with_default(
                         tracing::subscriber::NoSubscriber::default(),
@@ -664,7 +676,8 @@ fn generate_into(
         }
 
         let mut planned = PlannedTarget {
-            package: work_dir.to_path_buf(),
+            package: package_dir.to_path_buf(),
+            config: config_dir.to_path_buf(),
             language: t.language.clone(),
             lang_version: t.lang_version.clone(),
             mode,
@@ -738,7 +751,7 @@ fn generate_into(
             };
             // Wire numbers and the rest of `comline.handshake@2`'s facts, from the
             // package's history: only for a package that needs them.
-            request.facts = facts_for(work_dir, &context, &request, &gv.facts)
+            request.facts = facts_for(package_dir, &context, &request, &gv.facts)
                 .map_err(|e| miette!("target `{}`: {e}", t.language))?;
             if let Some(name) = overrides.package_name {
                 request.package.name = name.to_string();
@@ -887,7 +900,7 @@ fn generate_into(
                 target: Some(&t.language),
                 ..Overrides::default()
             };
-            generate_into(&dir, &overrides, registry, host, None, plan)
+            generate_into(Located::own(&dir)?, &overrides, registry, host, None, plan)
                 .wrap_err_with(|| format!("generating `{}`", dir.display()))?;
         }
         // What an earlier run left under this target's `deps/` that this one
@@ -935,7 +948,7 @@ fn generate_linked(
     };
     let overrides = crate_overrides(language, &out);
     generate_into(
-        &krate.source,
+        Located::own(&krate.source)?,
         &overrides,
         registry,
         host,
@@ -969,7 +982,7 @@ fn same_crate(
         .map(crate_files);
     let mut scratch = Plan::default();
     generate_into(
-        &krate.source,
+        Located::own(&krate.source)?,
         &crate_overrides(language, &out),
         registry,
         &mut Muted(host),
@@ -1129,7 +1142,7 @@ fn generate_copy(
     let scratch_out = linking.out(&format!("{package}@{build}"))?;
     let mut scratch = Plan::default();
     generate_into(
-        dir,
+        Located::own(dir)?,
         &Overrides {
             package_versions: Some(versions.clone()),
             ..crate_overrides(language, &scratch_out)
@@ -1167,7 +1180,7 @@ fn generate_copy(
             &build[..build.len().min(8)],
         )));
         generate_into(
-            dir,
+            Located::own(dir)?,
             &Overrides {
                 package_versions: Some(versions),
                 package_name: Some(&copy),
@@ -1235,6 +1248,7 @@ fn report(host: &mut dyn Host, language: &str, diagnostic: &Diagnostic) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::linking::plain;
     use comline_codegen::versions::Versions;
     use comline_codegen::{GeneratedFile, Generator};
 
@@ -1335,7 +1349,7 @@ mod tests {
         let mut host = Recorder::default();
 
         let plan = generate_package(
-            &app,
+            Located::find(&app).unwrap(),
             &Overrides::default(),
             &registry(per_schema),
             &mut host,
@@ -1393,8 +1407,13 @@ mod tests {
         );
         let mut host = Recorder::default();
 
-        let plan =
-            generate_package(&app, &Overrides::default(), &Registry::new(), &mut host).unwrap();
+        let plan = generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &Registry::new(),
+            &mut host,
+        )
+        .unwrap();
 
         assert_eq!(host.generated, [app.join("gen")]);
         let files: Vec<_> = plan.files().map(|f| f.dest.clone()).collect();
@@ -1414,7 +1433,7 @@ mod tests {
         package(&app, "");
 
         let error = generate_package(
-            &app,
+            Located::find(&app).unwrap(),
             &Overrides::default(),
             &registry(failing),
             &mut Recorder::default(),
@@ -1432,7 +1451,7 @@ mod tests {
         package(&app, "[generate]\nmode = \"lib\"\n");
 
         let plan = generate_package(
-            &app,
+            Located::find(&app).unwrap(),
             &Overrides::default(),
             &registry(per_schema),
             &mut Recorder::default(),
@@ -1464,6 +1483,7 @@ mod tests {
     fn planned(root: &str, links: &[(&str, &str)], external_std: &str) -> PlannedTarget {
         PlannedTarget {
             package: PathBuf::from(root),
+            config: PathBuf::from(root),
             language: "rust".into(),
             lang_version: "1.85.0".into(),
             mode: Mode::Lib,
@@ -1556,7 +1576,7 @@ mod tests {
 
     fn plan(dir: &Path, overrides: &Overrides) -> Result<Plan> {
         generate_package(
-            dir,
+            Located::find(dir).unwrap(),
             overrides,
             &registry(per_schema),
             &mut Recorder::default(),
@@ -1636,7 +1656,7 @@ mod tests {
         std::fs::write(copy.join("api.rs"), "// mine\n").unwrap();
         let mut host = Recorder::default();
         let left = generate_package(
-            &app,
+            Located::find(&app).unwrap(),
             &Overrides::default(),
             &registry(per_schema),
             &mut host,
@@ -1649,6 +1669,61 @@ mod tests {
                 .any(|e| e.starts_with("warning") && e.contains("left from an earlier run")),
             "{:?}",
             host.events
+        );
+    }
+
+    #[test]
+    fn a_consumer_file_generates_its_package_into_its_own_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let (api, client) = (temp.path().join("api"), temp.path().join("client"));
+        // The package's own file, which the consumer's doesn't read.
+        package(&api, "[generate]\nout = \"theirs\"\n");
+        std::fs::create_dir_all(&client).unwrap();
+        std::fs::write(
+            client.join(config::FILE_NAME),
+            "package = \"../api\"\n\n[generate]\nout = \"src/generated\"\n",
+        )
+        .unwrap();
+
+        let generated = plan(&client, &Overrides::default()).unwrap();
+        let target = &generated.targets[0];
+        assert_eq!(target.package, plain(&absolute(&api).unwrap()));
+        assert_eq!(target.config, plain(&absolute(&client).unwrap()));
+        let dests: Vec<_> = generated.files().map(|f| f.dest.clone()).collect();
+        assert!(!dests.is_empty());
+        for dest in &dests {
+            assert!(
+                dest.starts_with(client.join("src/generated")),
+                "{}",
+                dest.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_consumer_file_in_a_dependencys_directory_is_not_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        // `shared/comline.toml` configures another package, for a consumer
+        // living there: `shared` has no target of its own, so `app` gets a
+        // copy of it under `deps/` rather than linking another's crate.
+        let other = temp.path().join("other");
+        package(&other, LINKED);
+        std::fs::write(
+            shared.join(config::FILE_NAME),
+            format!("package = \"../other\"\n\n{LINKED}"),
+        )
+        .unwrap();
+
+        let linked = plan(&app, &Overrides::default()).unwrap();
+        let copy = absolute(&app.join("generated/rust/deps/shared")).unwrap();
+        assert!(
+            linked
+                .targets
+                .iter()
+                .any(|t| t.root.as_ref() == Some(&copy)),
+            "{:?}",
+            linked.targets.iter().map(|t| &t.root).collect::<Vec<_>>()
         );
     }
 
@@ -1807,7 +1882,7 @@ mod tests {
 
         let mut host = Recorder::default();
         let linked = generate_package(
-            &app,
+            Located::find(&app).unwrap(),
             &Overrides::default(),
             &registry(per_schema),
             &mut host,
