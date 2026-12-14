@@ -753,7 +753,7 @@ fn generate_into(
             // package's history: only for a package that needs them.
             request.facts = facts_for(package_dir, &context, &request, &gv.facts)
                 .map_err(|e| miette!("target `{}`: {e}", t.language))?;
-            if let Some(name) = overrides.package_name {
+            if let Some(name) = overrides.package_name.or(t.package_name.as_deref()) {
                 request.package.name = name.to_string();
             }
             refuse_missing_imports(&request, &t.language)?;
@@ -946,7 +946,12 @@ fn generate_linked(
             )
         }
     };
-    let overrides = crate_overrides(language, &out);
+    // Named as the package links it, whatever the dependency's own
+    // `package_name`.
+    let overrides = Overrides {
+        package_name: Some(&krate.package),
+        ..crate_overrides(language, &out)
+    };
     generate_into(
         Located::own(&krate.source)?,
         &overrides,
@@ -1629,6 +1634,73 @@ mod tests {
         assert!(
             error.contains("out of date: its schemas `api` changed"),
             "{error}"
+        );
+    }
+
+    /// [`per_schema`]'s files and a `names` file: the package's name and
+    /// the package each dependency it links is found as.
+    fn with_names(req: &GenerateRequest) -> eyre::Result<Vec<GeneratedFile>> {
+        let mut names = format!("package {}\n", req.package.name);
+        for (name, linked) in &req.linked {
+            names += &format!("links {name} = {}\n", linked.package);
+        }
+        let mut files = per_schema(req)?;
+        files.push(GeneratedFile {
+            path: PathBuf::from("names"),
+            contents: names,
+        });
+        Ok(files)
+    }
+
+    /// The `names` file [`with_names`] wrote into `root`, in `plan`.
+    fn names(plan: &Plan, root: &Path) -> String {
+        let dest = absolute(root).unwrap().join("names");
+        let file = plan
+            .files()
+            .find(|f| f.dest == dest)
+            .expect("a `names` file");
+        String::from_utf8(file.contents.clone()).unwrap()
+    }
+
+    #[test]
+    fn a_target_names_its_package_and_a_package_linking_it_finds_it_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        let renamed = format!("{LINKED}package_name = \"shared-async\"\n");
+        std::fs::write(shared.join(config::FILE_NAME), &renamed).unwrap();
+        let plan = |dir: &Path| {
+            generate_package(
+                Located::find(dir).unwrap(),
+                &Overrides::default(),
+                &registry(with_names),
+                &mut Recorder::default(),
+            )
+            .unwrap()
+        };
+
+        let own = plan(&shared);
+        assert_eq!(
+            names(&own, &shared.join("generated/rust")),
+            "package shared-async\n"
+        );
+        write(&own);
+        let linking = plan(&app);
+        assert_eq!(
+            names(&linking, &app.join("generated/rust")),
+            "package app\nlinks shared = shared-async\n"
+        );
+
+        // A crate of its own under `deps/` is named as the package links it.
+        let code_mode = renamed.replace("mode = \"lib\"", "mode = \"code\"");
+        std::fs::write(shared.join(config::FILE_NAME), code_mode).unwrap();
+        let copied = plan(&app);
+        assert_eq!(
+            names(&copied, &app.join("generated/rust")),
+            "package app\nlinks shared = shared\n"
+        );
+        assert_eq!(
+            names(&copied, &app.join("generated/rust/deps/shared")),
+            "package shared\n"
         );
     }
 

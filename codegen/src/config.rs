@@ -464,6 +464,13 @@ pub struct Target {
     /// only makes sense once a target already has `out` to itself.
     #[serde(default)]
     pub flatten: bool,
+    /// `lib` mode only: the generated package's name (a crate's `name`, a
+    /// `package.json`'s `name`), instead of the package's own with `::` as
+    /// `-`. Target-only, as one name across several languages is rarely
+    /// what's meant. Two configurations of one package that are built
+    /// together need different names: a Cargo workspace or lockfile holds
+    /// one package per name and version.
+    pub package_name: Option<String>,
 }
 
 /// `mode`: one of [`MODES`].
@@ -808,6 +815,8 @@ pub struct ResolvedTarget {
     pub versions: VersionSpec,
     /// `lib` mode only — see [`Target::flatten`].
     pub flatten: bool,
+    /// `lib` mode only — see [`Target::package_name`], checked.
+    pub package_name: Option<String>,
     /// See [`Generate::external_std`].
     pub external_std: bool,
     /// `dependencies = "link"`: see [`Generate::dependencies`].
@@ -860,7 +869,8 @@ impl ResolvedTarget {
     }
 
     /// Settings that have no effect in this target's mode: a `layout` in
-    /// `lib` mode, `flatten` in `code` mode. One message each.
+    /// `lib` mode, `flatten` or `package_name` in `code` mode. One message
+    /// each.
     pub fn ignored_settings(&self) -> Vec<String> {
         let mut ignored = Vec::new();
         if self.mode == Mode::Lib && self.layout != DEFAULT_LAYOUT {
@@ -879,6 +889,13 @@ impl ResolvedTarget {
             ignored.push(format!(
                 "target `{}`: `flatten` has no effect in `code` mode — it only \
                  changes where a `lib`-mode crate lands",
+                self.language
+            ));
+        }
+        if self.mode == Mode::Code && self.package_name.is_some() {
+            ignored.push(format!(
+                "target `{}`: `package_name` has no effect in `code` mode — it names \
+                 the package a `lib`-mode target writes",
                 self.language
             ));
         }
@@ -1118,6 +1135,7 @@ pub fn resolve(
                         async_api: None,
                         wire: Default::default(),
                         flatten: false,
+                        package_name: None,
                     }]
                 } else {
                     blocks
@@ -1322,6 +1340,9 @@ pub fn resolve(
             .or_else(|| cfg.generate.package_versions.clone())
             .unwrap_or_default();
 
+        if let Some(name) = &t.package_name {
+            check_package_name(name).map_err(|e| miette!("target `{}`: {e}", t.language))?;
+        }
         if t.timeout == Some(0) {
             return Err(miette!(
                 "target `{}`: `timeout = 0` - it's in seconds, and must be at least 1",
@@ -1348,6 +1369,7 @@ pub fn resolve(
             mode,
             versions,
             flatten: ov.flatten.filter(|_| apply_flag).unwrap_or(t.flatten),
+            package_name: t.package_name.clone(),
             external_std,
             link_dependencies: dependencies == "link",
             dependency_packages,
@@ -1359,6 +1381,24 @@ pub fn resolve(
     }
 
     Ok(resolved)
+}
+
+/// A `package_name` every generator can use: lowercase ASCII letters,
+/// digits, `-` and `_`, starting with a letter. A crate's name and an
+/// unscoped npm name both take it.
+fn check_package_name(name: &str) -> std::result::Result<(), String> {
+    let starts_with_letter = name.starts_with(|c: char| c.is_ascii_lowercase());
+    let valid = name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if starts_with_letter && valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`package_name = \"{name}\"` - a package name is lowercase letters, digits, `-` and \
+             `_`, starting with a letter"
+        ))
+    }
 }
 
 /// `default_envelope` left `comline.toml`: the envelope is part of the schema,
@@ -2147,6 +2187,36 @@ mod tests {
             ["target `rust`: `flatten` has no effect in `code` mode — it only changes where a \
               `lib`-mode crate lands"]
         );
+    }
+
+    #[test]
+    fn a_target_names_its_package() {
+        let t = target("mode = \"lib\"\npackage_name = \"shared-types_async2\"\n").unwrap();
+        assert_eq!(t.package_name.as_deref(), Some("shared-types_async2"));
+        assert!(t.ignored_settings().is_empty());
+        assert_eq!(target("mode = \"lib\"\n").unwrap().package_name, None);
+
+        let t = target("package_name = \"shared-async\"\n").unwrap();
+        assert_eq!(
+            t.ignored_settings(),
+            ["target `rust`: `package_name` has no effect in `code` mode — it names the package \
+              a `lib`-mode target writes"]
+        );
+
+        for bad in [
+            "", "Shared", "2shared", "-shared", "a::b", "@scope/a", "a b",
+        ] {
+            let err = target(&format!("package_name = \"{bad}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                err,
+                format!(
+                    "target `rust`: `package_name = \"{bad}\"` - a package name is lowercase \
+                     letters, digits, `-` and `_`, starting with a letter"
+                )
+            );
+        }
     }
 
     #[test]

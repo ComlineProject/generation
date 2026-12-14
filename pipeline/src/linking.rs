@@ -73,7 +73,8 @@ pub struct LinkedCrate {
     /// The name the package gives the dependency.
     pub name: String,
     /// The crate's name: the dependency's congregation name, as
-    /// [`request::package_name`] has it.
+    /// [`request::package_name`] has it, whatever `package_name` its own
+    /// target sets.
     pub package: String,
     /// The dependency's directory: its own, or its git checkout.
     pub source: PathBuf,
@@ -255,7 +256,7 @@ pub fn plan_links(
                     links.linked.insert(
                         name.clone(),
                         LinkedPackage {
-                            package,
+                            package: target.package_name.clone().unwrap_or(package),
                             source: PackageSource::Path(relative(from, &root)),
                             alias: None,
                         },
