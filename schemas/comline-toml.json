@@ -323,6 +323,10 @@
           "description": "This target's output root, relative to `comline.toml`. Overrides\n`[generate] out`.",
           "type": "string"
         },
+        "package_name": {
+          "description": "`lib` mode only: the generated package's name (a crate's `name`, a\n`package.json`'s `name`), instead of the package's own with `::` as\n`-`. Target-only, as one name across several languages is rarely\nwhat's meant. Two configurations of one package that are built\ntogether need different names: a Cargo workspace or lockfile holds\none package per name and version.",
+          "type": "string"
+        },
         "package_versions": {
           "allOf": [
             {
