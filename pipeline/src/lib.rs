@@ -14,6 +14,8 @@
 //!   their facts.
 //! - [`linking`]: the dependencies a target links as packages of their own
 //!   (`dependencies = "link"`), and where each one's crate goes.
+//! - [`workspace`]: whether a generated crate builds under the Cargo
+//!   workspace it lands in.
 //!
 //! - [`generate`]: all of it, from a package's directory to every file its
 //!   targets write, its linked dependencies' crates among them.
@@ -26,5 +28,6 @@ pub mod history;
 pub mod linking;
 pub mod locate;
 pub mod versions;
+pub mod workspace;
 
 pub use error::{ConfigError, HistoryError};
