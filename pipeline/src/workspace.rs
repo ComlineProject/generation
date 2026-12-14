@@ -273,7 +273,7 @@ mod tests {
                 "the crate at `{}` is under the Cargo workspace `{}`, which doesn't list it, so it \
                  won't build on its own: add `a/generated/rust` to that workspace's `members`, or \
                  to its `exclude`, or depend on it by path from one of its members",
-                dir.join("a/generated/rust").display(),
+                plain(&dir.join("a/generated/rust")).display(),
                 dir.join(MANIFEST).display(),
             )]
         );
