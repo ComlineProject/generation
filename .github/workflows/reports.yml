@@ -38,7 +38,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: Kinflou/langsframew/.github/actions/report-rust-coverage@c0e224284c3aea8d18e05d2cc19ab9aacd58c6bc # v0.1.0
+      - uses: Kinflou/langsframew/.github/actions/report-rust-coverage@5cf2fc511fdbead4f7066ec6d2aebf28f0b51c00 # v0.3.1
         with:
           output: reports/generation.coverage.json
           args: --workspace
@@ -69,7 +69,7 @@ jobs:
           pattern: report-*
           path: reports
           merge-multiple: true
-      - uses: Kinflou/langsframew/.github/actions/publish-report@c0e224284c3aea8d18e05d2cc19ab9aacd58c6bc # v0.1.0
+      - uses: Kinflou/langsframew/.github/actions/publish-report@5cf2fc511fdbead4f7066ec6d2aebf28f0b51c00 # v0.3.1
         with:
           reports: reports/generation.coverage.json
           readme: .github/reports-branch.md
