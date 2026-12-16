@@ -20,12 +20,12 @@
 //!
 //! Running an external generator and writing the files stay with the host.
 
+pub mod dependency_config;
 pub mod error;
 pub mod generate;
 pub mod history;
 pub mod linking;
 pub mod locate;
-pub mod variants;
 pub mod versions;
 
 pub use error::{ConfigError, HistoryError};

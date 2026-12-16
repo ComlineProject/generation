@@ -31,7 +31,7 @@ use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
 use crate::error::core_err;
 use crate::history;
-use crate::variants::{Variant, Variants};
+use crate::dependency_config::{Configuration, Configurations};
 
 /// The directory a package's linked dependencies' crates are generated into,
 /// beside its own output: `<crate>/deps/<package>/`.
@@ -79,9 +79,8 @@ pub struct LinkedCrate {
     pub package: String,
     /// The dependency's directory: its own, or its git checkout.
     pub source: PathBuf,
-    /// Its configuration the run links ([`Variants`]): the file it's
-    /// generated with.
-    pub variant: Variant,
+    /// How the run configures it ([`Configurations`]).
+    pub config: Configuration,
 }
 
 impl Linking {
@@ -180,8 +179,9 @@ pub struct Links {
     pub own: Vec<OwnOutput>,
     /// The directory of each dependency whose crate is generated, its own or
     /// one under `deps/`, by name: where an older build of it is found
-    /// (cli#192). A crate `comline.toml` gives has none.
-    pub dirs: BTreeMap<String, PathBuf>,
+    /// (cli#192), with how the run configures it. A crate `comline.toml`
+    /// gives has none.
+    pub dirs: BTreeMap<String, (PathBuf, Configuration)>,
     /// What the run should say: a path dependency that gets a copy.
     pub warnings: Vec<String>,
 }
@@ -198,9 +198,8 @@ pub struct OwnOutput {
     pub target: ResolvedTarget,
     /// The crate's root, absolute: the target's `lib_root`.
     pub root: PathBuf,
-    /// Its configuration the run links ([`Variants`]), whose file has
-    /// `target`.
-    pub variant: Variant,
+    /// How the run configures it ([`Configurations`]), with `target`.
+    pub config: Configuration,
 }
 
 /// For each dependency the package declares, the package it's linked to,
@@ -208,8 +207,8 @@ pub struct OwnOutput {
 /// `dependency.<name>` points at; for a path dependency with a target of
 /// its own that a package can link ([`own_target`]), the crate that target
 /// generates; or else the crate generated for it under `dir`, which is
-/// returned to generate. Each is the variant `variants` links of it. Paths
-/// are written from `from`.
+/// returned to generate. Each is configured as `configurations` says.
+/// Paths are written from `from`.
 ///
 /// Resolving a dependency fetches a git one into the shared cache; core
 /// reports what it does through `tracing`.
@@ -219,14 +218,15 @@ pub fn plan_links(
     t: &ResolvedTarget,
     from: &Path,
     dir: &Path,
-    variants: &Variants,
+    configurations: &Configurations,
 ) -> Result<Links> {
     let declared = DependencyConfig::parse_dependencies(&context.config.assignments)
         .map_err(|e| miette!("config.idp's dependencies: {e}"))?;
 
     let mut links = Links::default();
     for (name, dependency) in declared.into_iter().collect::<BTreeMap<_, _>>() {
-        if let Some(package) = t.dependency_packages.get(&name) {
+        let named = configurations.names(&name);
+        if let Some(package) = t.dependency_packages.get(&name).filter(|_| !named) {
             let source = match &package.source {
                 DependencySource::Path(path) => {
                     PackageSource::Path(relative(from, &absolute(path)?))
@@ -252,26 +252,29 @@ pub fn plan_links(
             .map_err(|e| core_err(&format!("dependency `{name}` doesn't resolve"), e))?;
         // Its crate's name, as its own generation names it.
         let package = request::package_name(&resolved.context.config.name.value);
-        let variant = variants.of(&name);
-
         let is_path = matches!(
             dependency.source,
             comline_core::package::config::dependency::DependencySource::Path { .. }
         );
+        let config = configurations.of(&name, is_path);
+
         if is_path {
-            match own_target(&resolved, &t.language, &variant) {
+            match own_target(&resolved, &t.language, &config)
+                .wrap_err_with(|| format!("dependency `{name}`"))?
+            {
                 Err(candidates) => {
                     let dir = plain(&absolute(&resolved.resolved_path)?);
                     return Err(ambiguous_own_target(
                         &name,
                         &t.language,
                         &package,
-                        &variant,
+                        &config,
                         &dir,
                         &candidates,
                     )?);
                 }
                 Ok(Some(target)) => {
+                    check_own_links(context, t, &name, &resolved, &target, configurations)?;
                     let root = plain(&absolute(&target.lib_root())?);
                     links.linked.insert(
                         name.clone(),
@@ -282,13 +285,13 @@ pub fn plan_links(
                         },
                     );
                     let dir = plain(&absolute(&resolved.resolved_path)?);
-                    links.dirs.insert(name.clone(), dir.clone());
+                    links.dirs.insert(name.clone(), (dir.clone(), config.clone()));
                     links.own.push(OwnOutput {
                         name,
                         dir,
                         target,
                         root,
-                        variant,
+                        config,
                     });
                     continue;
                 }
@@ -297,7 +300,7 @@ pub fn plan_links(
                      `dependencies = \"link\"`, the latest version only) in {}, so it gets a crate \
                      of its own under `{DEPS_DIR}/`, whose types won't match another package's copy",
                     t.language,
-                    variant_file(&variant),
+                    config,
                 )),
             }
         }
@@ -311,14 +314,15 @@ pub fn plan_links(
                 alias: None,
             },
         );
-        links
-            .dirs
-            .insert(name.clone(), plain(&absolute(&resolved.resolved_path)?));
+        links.dirs.insert(
+            name.clone(),
+            (plain(&absolute(&resolved.resolved_path)?), config.clone()),
+        );
         links.to_generate.push(LinkedCrate {
             name,
             package,
             source: resolved.resolved_path,
-            variant,
+            config,
         });
     }
 
@@ -329,11 +333,11 @@ pub fn plan_links(
 /// for `language` a package can link: `mode = "lib"`, `dependencies =
 /// "link"` (inlining its own dependencies would put their types under it,
 /// where the package's code doesn't look), and the latest version only. Of
-/// its variant `variant`'s file ([`ComlineToml::load_variant`]): its own
-/// `comline.toml` for `default`, where a file that names another package
-/// isn't its own.
+/// the file `config` is ([`Configuration::load`]): its own `comline.toml`
+/// unless the run names one, where a file that names another package isn't
+/// its own; a file named for it that configures another is an error.
 ///
-/// More than one such target is an error, with each of them: they're
+/// More than one such target is refused, with each of them: they're
 /// different packages (a Cargo workspace holds one per name), and the
 /// package's code is generated against one of them, so which is never left
 /// to the order they're written in. That holds in every language, whatever
@@ -341,16 +345,20 @@ pub fn plan_links(
 pub fn own_target(
     dependency: &ResolvedDependency,
     language: &str,
-    variant: &Variant,
-) -> std::result::Result<Option<ResolvedTarget>, Vec<ResolvedTarget>> {
+    config: &Configuration,
+) -> Result<std::result::Result<Option<ResolvedTarget>, Vec<ResolvedTarget>>> {
     let dir = &dependency.resolved_path;
-    let Some((file, cfg)) = variant.load(dir).ok().flatten() else {
-        return Ok(None);
+    let loaded = match config {
+        Configuration::File { .. } => config.load(dir)?,
+        _ => config.load(dir).ok().flatten(),
+    };
+    let Some((file, cfg)) = loaded else {
+        return Ok(Ok(None));
     };
     // Its paths are from the file's directory.
     let file_dir = file.parent().unwrap_or(dir);
     let Some(frozen) = dependency.context.config_frozen.as_deref() else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let declared = targets::declared(frozen);
     let overrides = Overrides {
@@ -358,29 +366,84 @@ pub fn own_target(
         ..Overrides::default()
     };
     let Ok(resolved) = config::resolve(&cfg, &declared, file_dir, &overrides) else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
     let mut linkable: Vec<ResolvedTarget> = resolved
         .into_iter()
         .filter(|t| t.mode == Mode::Lib && t.link_dependencies && t.versions == VersionSpec::Latest)
         .collect();
-    match linkable.len() {
+    Ok(match linkable.len() {
         0 => Ok(None),
         1 => Ok(linkable.pop()),
         _ => Err(linkable),
+    })
+}
+
+/// Whether the crate `target` generates of the dependency `by` (resolved
+/// as `resolved`) links each of `by`'s own dependencies as the run
+/// configures it (`configurations`). That crate is generated already, by a
+/// run starting from `by`'s file: where it configured one otherwise, the
+/// package's crate and `by`'s would use two crates of it. One linked to a
+/// package that's there already, by `t` (the package's target) or by
+/// `target`, isn't checked.
+fn check_own_links(
+    context: &ProjectContext,
+    t: &ResolvedTarget,
+    by: &str,
+    resolved: &ResolvedDependency,
+    target: &ResolvedTarget,
+    configurations: &Configurations,
+) -> Result<()> {
+    let declared = DependencyConfig::parse_dependencies(&resolved.context.config.assignments)
+        .map_err(|e| miette!("dependency `{by}`'s config.idp's dependencies: {e}"))?;
+    for (name, dependency) in declared.into_iter().collect::<BTreeMap<_, _>>() {
+        if t.dependency_packages.contains_key(&name) || target.dependency_packages.contains_key(&name) {
+            continue;
+        }
+        let Some(dir) = context
+            .dependency_packages
+            .iter()
+            .find(|package| package.name() == name)
+            .map(|package| &package.dir)
+        else {
+            continue;
+        };
+        let is_path = matches!(
+            dependency.source,
+            comline_core::package::config::dependency::DependencySource::Path { .. }
+        );
+        let theirs = match target.dependency_configs.get(&name) {
+            Some(path) => Configuration::file(path, &path.display().to_string()),
+            None if is_path => Configuration::Own,
+            None => Configuration::Defaults,
+        };
+        let ours = configurations.of(&name, is_path);
+        let same = theirs == ours
+            || theirs.identity(dir).wrap_err_with(|| format!("dependency `{by}`"))?
+                == ours.identity(dir)?;
+        if !same {
+            return Err(miette!(
+                "dependency `{by}`'s crate links `{name}` configured by {theirs}, and this \
+                 generation links it configured by {ours}: a package is linked one way, or `{by}`'s \
+                 crate and the package's would use two crates of `{name}`. Configure `{name}` as \
+                 `{by}`'s file does (`[generate.target.dependency.{name}] config`), or `{by}`'s as \
+                 this generation does"
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Why a dependency with several targets a package can link
 /// ([`own_target`]) isn't linked to any: each one, as its crate's name
 /// (`package` when the target sets no `package_name`) and where it's
-/// generated, from the dependency's directory `dir`; in its variant
-/// `variant`'s file.
+/// generated, from the dependency's directory `dir`; in the file `config`
+/// is.
 fn ambiguous_own_target(
     name: &str,
     language: &str,
     package: &str,
-    variant: &Variant,
+    config: &Configuration,
     dir: &Path,
     candidates: &[ResolvedTarget],
 ) -> Result<miette::Report> {
@@ -393,23 +456,13 @@ fn ambiguous_own_target(
     Ok(miette!(
         "dependency `{name}` has {} `{language}` targets a package can link in {}: {}. \
          Which one the package's code is generated against isn't picked for it: leave one such \
-         target in that file, giving the others variants of their own (`[variants]` in the \
-         dependency's {}) to choose with `[generate.variants]`, or link one with \
+         target in that file, or name a file configuring `{name}` with \
+         `[generate.target.dependency.{name}] config = \"<file.toml>\"`, or link one with \
          `[generate.target.dependency.{name}]` (`path` to its crate, `package` its name)",
         candidates.len(),
-        variant_file(variant),
+        config,
         each.join(", "),
-        config::FILE_NAME,
     ))
-}
-
-/// A dependency's configuration `variant`'s file, as a message names it.
-fn variant_file(variant: &Variant) -> String {
-    match variant {
-        Variant::Named(name) if name == config::DEFAULT_VARIANT => format!("its {}", config::FILE_NAME),
-        Variant::Named(name) => format!("its variant `{name}`'s file"),
-        Variant::File { shown, .. } => format!("`{shown}`"),
-    }
 }
 
 /// The record of `own`'s crate, when it's current: it was generated, no file
@@ -650,7 +703,7 @@ mod tests {
             name: "claimed".into(),
             package: "claimed".into(),
             source: dir.path().to_path_buf(),
-            variant: Variant::default(),
+            config: Configuration::Own,
         };
         std::fs::create_dir_all(deps.join("claimed")).unwrap();
         linking.claim(&claimed).unwrap();
@@ -684,7 +737,7 @@ mod tests {
             name: "shared".into(),
             package: "shared".into(),
             source: source.to_path_buf(),
-            variant: Variant::default(),
+            config: Configuration::Own,
         };
 
         let mut linking = Linking::new(dir.path().join("deps"), &target());
