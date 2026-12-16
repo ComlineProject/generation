@@ -143,14 +143,6 @@ pub struct ComlineToml {
     /// with which renderer.
     #[serde(default)]
     pub doc: Doc,
-    /// The package's other configurations, by name: `[variants] async =
-    /// "comline.async.toml"`, each a file configuring this same package,
-    /// relative to this one. This file is the `default` variant. A package
-    /// linking this one is generated against the variant its generation
-    /// chooses (`[generate.variants]`), else `default`. Read in the
-    /// package's own file only.
-    #[serde(default)]
-    pub variants: std::collections::BTreeMap<String, String>,
 }
 
 /// Where the package a `comline.toml` configures is: `package = "../api"`,
@@ -374,16 +366,6 @@ pub struct Generate {
     /// `[[generate.target]]` blocks.
     #[serde(rename = "target")]
     pub targets: Vec<Target>,
-    /// Which variant of each dependency is linked, by the name config.idp
-    /// gives it: one its own file declares under `[variants]`
-    /// (`[generate.variants] shared = "async"`), or a file configuring it,
-    /// wherever it is, relative to this one (`shared =
-    /// "../elsewhere/comline.async.toml"`): a value ending in `.toml`. One
-    /// per generation, across the dependency graph: every package linking
-    /// `shared` links that configuration, and one that chooses differently
-    /// for its own dependencies is refused. A dependency declaring variants
-    /// needs one chosen; one without is linked as its own `comline.toml`.
-    pub variants: std::collections::BTreeMap<String, String>,
 }
 
 /// `wire = { ... }`, by wire entry name as written.
@@ -497,10 +479,13 @@ pub struct Target {
     #[serde(default)]
     #[schemars(schema_with = "dependencies_schema")]
     pub dependencies: Option<String>,
-    /// An existing package to link a dependency to, instead of generating
-    /// one, by the name config.idp gives the dependency:
-    /// `[generate.target.dependency.shared] path = "../shared-rs"`. Only
-    /// read when the target links its dependencies.
+    /// How a dependency is linked, by the name config.idp gives it: to an
+    /// existing package instead of one generated for it
+    /// (`[generate.target.dependency.shared] path = "../shared-rs"`), or to
+    /// the one a file configuring it generates (`config =
+    /// "../shared-async.toml"`). Only read when the target links its
+    /// dependencies, and only in the file a run starts from: it holds for
+    /// every package in the dependency graph.
     #[serde(default, rename = "dependency")]
     pub dependency_packages: std::collections::BTreeMap<String, DependencyPackage>,
     /// Whether this target's decoding runs `@validators` checks: `collect`,
@@ -545,8 +530,9 @@ fn dependencies_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "enum": DEPENDENCIES })
 }
 
-/// A package a linked dependency is found in, rather than one generated for
-/// it: a directory, or a git repository at a revision.
+/// How a linked dependency is linked: to a package it's found in, rather
+/// than one generated for it (a directory, or a git repository at a
+/// revision), or to the one a file configuring it generates.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DependencyPackage {
@@ -559,6 +545,11 @@ pub struct DependencyPackage {
     pub git: Option<String>,
     /// The revision of `git` to use.
     pub rev: Option<String>,
+    /// A `comline.toml`-shaped file configuring the dependency, relative to
+    /// this one: the dependency is generated as that file says, and linked
+    /// to what it generates. Its `package`, when set, is the dependency.
+    /// Alone: the package comes from the file.
+    pub config: Option<String>,
 }
 
 /// Where a [`DependencyPackage`] is, checked: a directory (made absolute)
@@ -577,10 +568,26 @@ pub struct ResolvedDependencyPackage {
     pub source: DependencySource,
 }
 
+/// A [`DependencyPackage`], checked: a package to link, or a file
+/// configuring the dependency (made absolute).
+enum ResolvedLink {
+    Package(ResolvedDependencyPackage),
+    Config(PathBuf),
+}
+
 impl DependencyPackage {
-    /// Exactly one of `path` and `git`, `rev` with `git` only; `path` made
-    /// absolute against `work_dir`.
-    fn resolve(&self, work_dir: &Path, language: &str, name: &str) -> Result<ResolvedDependencyPackage> {
+    /// `config` alone, or exactly one of `path` and `git`, `rev` with `git`
+    /// only; `path` and `config` made absolute against `work_dir`.
+    fn resolve(&self, work_dir: &Path, language: &str, name: &str) -> Result<ResolvedLink> {
+        if let Some(config) = &self.config {
+            if self.package.is_some() || self.path.is_some() || self.git.is_some() || self.rev.is_some() {
+                return Err(miette!(
+                    "target `{language}`: `dependency.{name}` sets `config` and a package to link - \
+                     it's generated as `config` says, or linked to a package that's there already"
+                ));
+            }
+            return Ok(ResolvedLink::Config(work_dir.join(config)));
+        }
         let source = match (&self.path, &self.git, &self.rev) {
             (Some(path), None, None) => DependencySource::Path(work_dir.join(path)),
             (None, Some(url), Some(rev)) => DependencySource::Git { url: url.clone(), rev: rev.clone() },
@@ -596,7 +603,7 @@ impl DependencyPackage {
             (None, None, None) => {
                 return Err(miette!(
                     "target `{language}`: `dependency.{name}` says where the package is with `path`, \
-                     or `git` and `rev`"
+                     or `git` and `rev`, or how it's generated with `config`"
                 ))
             }
             (Some(_), Some(_), _) | (Some(_), None, Some(_)) => {
@@ -605,7 +612,7 @@ impl DependencyPackage {
                 ))
             }
         };
-        Ok(ResolvedDependencyPackage { package: self.package.clone(), source })
+        Ok(ResolvedLink::Package(ResolvedDependencyPackage { package: self.package.clone(), source }))
     }
 }
 
@@ -815,102 +822,10 @@ impl ComlineToml {
         let own = cfg.package_dir(dir).is_some_and(|package| same_dir(&package, dir));
         Ok(own.then_some(cfg))
     }
-
-    /// The file configuring the package in `dir` as its variant `variant`
-    /// ([`ComlineToml::variants`]), and its settings: its own `comline.toml`
-    /// for `default`, `None` when it has none. A variant its own file
-    /// doesn't declare is an error, as is a variant's file that configures
-    /// another package or declares variants of its own.
-    pub fn load_variant(dir: &Path, variant: &str) -> Result<Option<(PathBuf, Self)>> {
-        let own = Self::load_own(dir)?;
-        if variant == DEFAULT_VARIANT {
-            return Ok(own.map(|cfg| (dir.join(FILE_NAME), cfg)));
-        }
-        let declared = own.as_ref().map(|cfg| &cfg.variants);
-        let Some(file) = declared.and_then(|variants| variants.get(variant)) else {
-            let names = std::iter::once(DEFAULT_VARIANT)
-                .chain(declared.into_iter().flat_map(|v| v.keys().map(String::as_str)))
-                .map(|name| format!("`{name}`"))
-                .collect::<Vec<_>>();
-            return Err(miette!(
-                "the package in `{}` has no variant `{variant}`: it has {}",
-                dir.display(),
-                names.join(", ")
-            ));
-        };
-        let shown = format!("variant `{variant}`'s `{file}`");
-        Self::load_configuration(dir, &dir.join(file), &shown).map(Some)
-    }
-
-    /// The file at `path`, wherever it is, as a configuration of the
-    /// package in `dir` that a package linking it names (`[generate.variants]
-    /// shared = "../elsewhere/comline.async.toml"`), and its settings. As a
-    /// declared variant's, the file configures that package and declares no
-    /// variants of its own.
-    pub fn load_variant_file(dir: &Path, path: &Path) -> Result<(PathBuf, Self)> {
-        let shown = format!("`{}`", path.display());
-        Self::load_configuration(dir, path, &shown)
-    }
-
-    /// The file at `path` as a configuration of the package in `dir`, that
-    /// messages call `shown`: it configures that package, and declares no
-    /// variants of its own.
-    fn load_configuration(dir: &Path, path: &Path, shown: &str) -> Result<(PathBuf, Self)> {
-        let cfg = Self::load_file(path)
-            .wrap_err_with(|| format!("{shown}, a configuration of the package in `{}`", dir.display()))?;
-        let file_dir = path.parent().unwrap_or(dir);
-        if !cfg.package_dir(file_dir).is_some_and(|package| same_dir(&package, dir)) {
-            return Err(miette!(
-                "{shown} configures another package than the one in `{}`",
-                dir.display()
-            ));
-        }
-        if !cfg.variants.is_empty() {
-            return Err(miette!(
-                "{shown} declares variants of its own: a package's variants are declared in its \
-                 {FILE_NAME}"
-            ));
-        }
-        Ok((path.to_path_buf(), cfg))
-    }
-}
-
-/// Whether a `[generate.variants]` (or `--variant`) value names a
-/// configuration file rather than a variant: it ends in `.toml`, which no
-/// variant's name can.
-pub fn names_a_file(value: &str) -> bool {
-    value.ends_with(".toml")
-}
-
-/// The variant every package has: its own `comline.toml`
-/// ([`ComlineToml::variants`]).
-pub const DEFAULT_VARIANT: &str = "default";
-
-/// A variant's name, as `[variants]` declares it: lowercase ASCII letters,
-/// digits, `-` and `_`, starting with a letter, and not `default`, which is
-/// the package's own file.
-fn check_variant_name(name: &str) -> std::result::Result<(), String> {
-    if name == DEFAULT_VARIANT {
-        return Err(format!(
-            "`[variants]` declares `{DEFAULT_VARIANT}`, which is the package's own {FILE_NAME}"
-        ));
-    }
-    let starts_with_letter = name.starts_with(|c: char| c.is_ascii_lowercase());
-    let valid = name
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
-    if starts_with_letter && valid {
-        Ok(())
-    } else {
-        Err(format!(
-            "`[variants]` declares `{name}` - a variant's name is lowercase letters, digits, `-` \
-             and `_`, starting with a letter"
-        ))
-    }
 }
 
 /// Whether `a` and `b` are one directory, however they're written.
-fn same_dir(a: &Path, b: &Path) -> bool {
+pub fn same_dir(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -956,10 +871,10 @@ pub struct Overrides<'a> {
     /// package's own. No flag sets it: it names a second copy of a linked
     /// dependency's crate, for an older version of the package (cli#192).
     pub package_name: Option<&'a str>,
-    /// `--variant <dependency>=<variant>`: over `[generate.variants]`, by
-    /// dependency. A value ending in `.toml` is a file configuring it,
-    /// relative to the current directory.
-    pub variants: Vec<(&'a str, &'a str)>,
+    /// `--dependency-config <dependency>=<file.toml>`: a file configuring
+    /// the dependency, relative to the current directory, over every
+    /// target's `dependency.<name>`.
+    pub dependency_configs: Vec<(&'a str, &'a str)>,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
@@ -984,8 +899,12 @@ pub struct ResolvedTarget {
     pub external_std: bool,
     /// `dependencies = "link"`: see [`Generate::dependencies`].
     pub link_dependencies: bool,
-    /// See [`Target::dependency_packages`], checked, by the dependency's name.
+    /// See [`Target::dependency_packages`], checked, by the dependency's
+    /// name: those linked to a package that's there already.
     pub dependency_packages: std::collections::BTreeMap<String, ResolvedDependencyPackage>,
+    /// See [`Target::dependency_packages`]: the file configuring each
+    /// dependency that sets `config`, absolute, by its name.
+    pub dependency_configs: std::collections::BTreeMap<String, PathBuf>,
     /// See [`Generate::validate_on_decode`].
     pub validate_on_decode: ValidateOnDecode,
     /// Why `validate_on_decode` is off: set exactly when it is, from
@@ -1219,9 +1138,6 @@ pub fn resolve(
     if let Some(written) = moved.flatten().next() {
         return Err(moved_default_envelope(written));
     }
-    for name in cfg.variants.keys() {
-        check_variant_name(name).map_err(|e| miette!("{e}"))?;
-    }
 
     if let Some(t) = cfg.generate.targets.iter().find(|t| t.language.is_empty()) {
         return Err(match &t.generator {
@@ -1434,11 +1350,18 @@ pub fn resolve(
             cfg.generate.external_std,
             default_external_std(mode, dependencies == "link"),
         );
-        let dependency_packages = t
-            .dependency_packages
-            .iter()
-            .map(|(name, package)| Ok((name.clone(), package.resolve(work_dir, &t.language, name)?)))
-            .collect::<Result<_>>()?;
+        let mut dependency_packages = std::collections::BTreeMap::new();
+        let mut dependency_configs = std::collections::BTreeMap::new();
+        for (name, package) in &t.dependency_packages {
+            match package.resolve(work_dir, &t.language, name)? {
+                ResolvedLink::Package(package) => {
+                    dependency_packages.insert(name.clone(), package);
+                }
+                ResolvedLink::Config(file) => {
+                    dependency_configs.insert(name.clone(), file);
+                }
+            }
+        }
         // Same precedence; a flag or env var is one of the checking modes
         // (a give-up's reason is written in comline.toml).
         let (validate_on_decode, validate_on_decode_off) = match (
@@ -1539,6 +1462,7 @@ pub fn resolve(
             external_std,
             link_dependencies: dependencies == "link",
             dependency_packages,
+            dependency_configs,
             validate_on_decode,
             validate_on_decode_off,
             async_api: t.async_api.or(cfg.generate.async_api).unwrap_or(false),
@@ -2430,40 +2354,36 @@ mod tests {
         assert!(linked.check_version_count(2).is_ok());
     }
 
-    /// `[variants]` names each of a package's other files, and the choice
-    /// of one, `[generate.variants]`, parses beside the targets.
+    /// `dependency.<name>.config` names a file configuring the dependency,
+    /// from this one, instead of a package to link; it sets nothing else.
+    /// A package's own `[variants]`, and `[generate.variants]`, aren't
+    /// read anymore: they're refused as unknown.
     #[test]
-    fn variants_are_declared_by_name_and_chosen_by_dependency() {
+    fn a_dependency_can_be_configured_by_a_file_instead_of_linked() {
         let cfg = parse(
-            "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\n\
-             [generate.variants]\nshared = \"async\"\n\n\
-             [variants]\nasync = \"comline.async.toml\"\n",
+            "[[generate.target]]\nlanguage = \"rust\"\ndependencies = \"link\"\n\n\
+             [generate.target.dependency.shared]\nconfig = \"../shared-async.toml\"\n\n\
+             [generate.target.dependency.base]\npath = \"../base-rs\"\n",
         );
-        assert_eq!(cfg.variants["async"], "comline.async.toml");
-        assert_eq!(cfg.generate.variants["shared"], "async");
-        assert!(resolve(&cfg, &[], Path::new("/x"), &Overrides::default()).is_ok());
-
-        let declaring = |name: &str| {
-            let cfg = parse(&format!(
-                "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\n[variants]\n\"{name}\" = \"other.toml\"\n"
-            ));
-            resolve(&cfg, &[], Path::new("/x"), &Overrides::default())
-                .err()
-                .map(|e| e.to_string())
-        };
+        let resolved = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap();
         assert_eq!(
-            declaring("default").as_deref(),
-            Some("`[variants]` declares `default`, which is the package's own comline.toml")
+            resolved[0].dependency_configs["shared"],
+            Path::new("/x").join("../shared-async.toml")
         );
-        for bad in ["Async", "2fast", "a b", ""] {
-            assert_eq!(
-                declaring(bad),
-                Some(format!(
-                    "`[variants]` declares `{bad}` - a variant's name is lowercase letters, digits, \
-                     `-` and `_`, starting with a letter"
-                ))
-            );
+        assert!(!resolved[0].dependency_packages.contains_key("shared"));
+        assert!(resolved[0].dependency_packages.contains_key("base"));
+
+        let both = parse(
+            "[[generate.target]]\nlanguage = \"rust\"\ndependencies = \"link\"\n\n\
+             [generate.target.dependency.shared]\nconfig = \"a.toml\"\npath = \"../shared-rs\"\n",
+        );
+        let error = resolve(&both, &rust(), Path::new("/x"), &Overrides::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("sets `config` and a package to link"), "{error}");
+
+        for removed in ["[variants]\nasync = \"comline.async.toml\"\n", "[generate.variants]\nshared = \"async\"\n"] {
+            assert!(ComlineToml::parse(removed).is_err(), "{removed}");
         }
-        assert_eq!(declaring("async-2_x"), None);
     }
 }

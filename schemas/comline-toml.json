@@ -12,8 +12,12 @@
     },
     "DependencyPackage": {
       "additionalProperties": false,
-      "description": "A package a linked dependency is found in, rather than one generated for\nit: a directory, or a git repository at a revision.",
+      "description": "How a linked dependency is linked: to a package it's found in, rather\nthan one generated for it (a directory, or a git repository at a\nrevision), or to the one a file configuring it generates.",
       "properties": {
+        "config": {
+          "description": "A `comline.toml`-shaped file configuring the dependency, relative to\nthis one: the dependency is generated as that file says, and linked\nto what it generates. Its `package`, when set, is the dependency.\nAlone: the package comes from the file.",
+          "type": "string"
+        },
         "git": {
           "description": "Its git repository; needs `rev`.",
           "type": "string"
@@ -227,14 +231,6 @@
             }
           ]
         },
-        "variants": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "default": {},
-          "description": "Which variant of each dependency is linked, by the name config.idp\ngives it: one its own file declares under `[variants]`\n(`[generate.variants] shared = \"async\"`), or a file configuring it,\nwherever it is, relative to this one (`shared =\n\"../elsewhere/comline.async.toml\"`): a value ending in `.toml`. One\nper generation, across the dependency graph: every package linking\n`shared` links that configuration, and one that chooses differently\nfor its own dependencies is refused. A dependency declaring variants\nneeds one chosen; one without is linked as its own `comline.toml`.",
-          "type": "object"
-        },
         "wire": {
           "additionalProperties": {
             "$ref": "#/definitions/WireEntry"
@@ -296,7 +292,7 @@
           "additionalProperties": {
             "$ref": "#/definitions/DependencyPackage"
           },
-          "description": "An existing package to link a dependency to, instead of generating\none, by the name config.idp gives the dependency:\n`[generate.target.dependency.shared] path = \"../shared-rs\"`. Only\nread when the target links its dependencies.",
+          "description": "How a dependency is linked, by the name config.idp gives it: to an\nexisting package instead of one generated for it\n(`[generate.target.dependency.shared] path = \"../shared-rs\"`), or to\nthe one a file configuring it generates (`config =\n\"../shared-async.toml\"`). Only read when the target links its\ndependencies, and only in the file a run starts from: it holds for\nevery package in the dependency graph.",
           "type": "object"
         },
         "external_std": {
@@ -474,14 +470,6 @@
         }
       ],
       "description": "The package this file configures: its directory, relative to this\nfile. Unset, it's the directory this file is in. A file that names\nanother package belongs to a consumer of it, and keeps its own\nsettings in its own tree (docs#217)."
-    },
-    "variants": {
-      "additionalProperties": {
-        "type": "string"
-      },
-      "default": {},
-      "description": "The package's other configurations, by name: `[variants] async =\n\"comline.async.toml\"`, each a file configuring this same package,\nrelative to this one. This file is the `default` variant. A package\nlinking this one is generated against the variant its generation\nchooses (`[generate.variants]`), else `default`. Read in the\npackage's own file only.",
-      "type": "object"
     }
   },
   "title": "comline.toml",

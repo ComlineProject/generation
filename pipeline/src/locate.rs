@@ -14,7 +14,7 @@ use miette::Result;
 
 use crate::error::ConfigError;
 use crate::linking::{absolute, plain};
-use crate::variants::Variant;
+use crate::dependency_config::Configuration;
 
 /// A run's settings, and the package they're for.
 #[derive(Debug)]
@@ -104,13 +104,17 @@ impl Located {
         })
     }
 
-    /// The package in `dir`, with what its configuration `variant`'s file
-    /// says of it ([`Variant::load`]): a linked dependency's, as the run
-    /// chose it. [`Located::own`] for `default`.
-    pub fn variant(dir: &Path, variant: &Variant) -> Result<Self> {
+    /// The package in `dir`, with what its configuration `configuration`
+    /// says of it ([`Configuration::load`]): a linked dependency's, as the
+    /// run configures it. [`Located::own`] for its own file; the defaults,
+    /// with no file, read nothing of `dir` but the package.
+    pub fn configured(dir: &Path, configuration: &Configuration) -> Result<Self> {
         let dir = plain(&absolute(dir)?);
-        match variant.load(&dir)? {
-            Some((file, toml)) if !variant.is_default() => {
+        if *configuration == Configuration::Own {
+            return Self::own(&dir);
+        }
+        match configuration.load(&dir)? {
+            Some((file, toml)) => {
                 let file = plain(&file);
                 Ok(Self {
                     toml,
@@ -119,7 +123,12 @@ impl Located {
                     package: dir,
                 })
             }
-            _ => Self::own(&dir),
+            None => Ok(Self {
+                toml: ComlineToml::default(),
+                file: None,
+                dir: dir.clone(),
+                package: dir,
+            }),
         }
     }
 }
@@ -271,5 +280,49 @@ mod tests {
             assert_eq!(located.file.is_some(), own, "{written}");
             assert_eq!(located.package, root.join("shared"));
         }
+    }
+
+    /// A fetched dependency is configured with the defaults: its own
+    /// `comline.toml` isn't read, as it isn't pinned with it. A file naming
+    /// it by its repository configures it.
+    #[test]
+    fn a_fetched_dependency_is_configured_by_the_defaults_or_a_file_naming_it() {
+        use comline_core::package::config::dependency::with_cache_root;
+        let temp = tempfile::tempdir().unwrap();
+        let root = plain(&absolute(temp.path()).unwrap());
+        let api = root.join("api");
+        let commit = repository(
+            &api,
+            &[
+                ("config.idp", "congregation api\nspecification_version = 1\n"),
+                ("src/api.ids", ""),
+                ("comline.toml", "[generate]\nout = \"theirs\"\n"),
+            ],
+        );
+        let uri = api.to_string_lossy().replace('\\', "/");
+        let cache = root.join("cache");
+        let checkout = with_cache_root(&cache, || git_checkout(&uri, &commit)).unwrap();
+
+        let defaults = Located::configured(&checkout, &Configuration::Defaults).unwrap();
+        assert_eq!(defaults.file, None);
+        assert_eq!(defaults.toml.generate.out, None);
+        assert_eq!(defaults.package, plain(&checkout));
+
+        let file = |name: &str, contents: &str| {
+            let path = root.join("consumer").join(name);
+            touch(&path, contents);
+            Configuration::File { path, shown: name.to_string() }
+        };
+        let naming = file(
+            "api.toml",
+            &format!("package = {{ git = \"{uri}\", commit = \"{commit}\" }}\n[generate]\nout = \"mine\"\n"),
+        );
+        let configured = with_cache_root(&cache, || Located::configured(&checkout, &naming)).unwrap();
+        assert_eq!(configured.toml.generate.out.as_deref(), Some("mine"));
+        assert_eq!(configured.dir, root.join("consumer"));
+
+        let other = file("other.toml", "package = \"../api\"\n");
+        let error = Located::configured(&checkout, &other).unwrap_err().to_string();
+        assert!(error.contains("configures another package"), "{error}");
     }
 }
