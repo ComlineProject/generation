@@ -1,18 +1,20 @@
-//! Which variant of each dependency a generation links (generation#205): a
-//! package's other configurations, each a file its own `comline.toml`
-//! declares under `[variants]`, that file being `default`. One is chosen
-//! per run, by the dependency's name, and holds across the dependency
-//! graph: one name is one package in a graph (core#296), so every package
-//! linking it links the same variant. A variant that chooses differently
-//! for its own dependencies than the run does is refused, as its crate
-//! would link another crate of them than the package's does.
+//! Which configuration of each dependency a generation links
+//! (generation#205): a variant its own `comline.toml` declares under
+//! `[variants]` (that file being `default`), or a file configuring it that
+//! the generation names, wherever it is. One is chosen per run, by the
+//! dependency's name, and holds across the dependency graph: one name is
+//! one package in a graph (core#296), so every package linking it links
+//! the same configuration. One that chooses differently for its own
+//! dependencies than the run does is refused, as its crate would link
+//! another crate of them than the package's does.
 //!
 //! Which one is never left to a default where there's a choice: a linked
 //! package that declares variants needs one chosen, and one with another
-//! configuration it could be linked as that it doesn't declare is refused,
-//! as a package linking it couldn't choose that one.
+//! configuration beside it that it doesn't declare, and the run doesn't
+//! name, is refused, as a package linking it couldn't choose that one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use comline_codegen::config::{
@@ -20,39 +22,111 @@ use comline_codegen::config::{
 };
 use comline_codegen::{targets, Mode};
 use comline_core::package::config::ir::context::ProjectContext;
-use miette::{miette, Result, WrapErr};
+use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
-/// The variant a run links of each dependency, by the name config.idp
-/// gives it.
+use crate::linking::plain;
+
+/// A configuration of a dependency: a variant its own `comline.toml`
+/// declares, by name, or a file configuring it, wherever it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Variant {
+    Named(String),
+    /// The file, absolute, and as it was written.
+    File { path: PathBuf, shown: String },
+}
+
+impl Default for Variant {
+    fn default() -> Self {
+        Variant::Named(DEFAULT_VARIANT.to_string())
+    }
+}
+
+impl fmt::Display for Variant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Variant::Named(name) => f.write_str(name),
+            Variant::File { shown, .. } => f.write_str(shown),
+        }
+    }
+}
+
+impl Variant {
+    /// `value` as written in `[generate.variants]` in a file in `base`, or
+    /// with `--variant` from the current directory `base`: a file when it
+    /// ends in `.toml` ([`config::names_a_file`]).
+    pub fn written(value: &str, base: &Path) -> Self {
+        match config::names_a_file(value) {
+            true => Variant::File {
+                path: plain(&base.join(value)),
+                shown: value.to_string(),
+            },
+            false => Variant::Named(value.to_string()),
+        }
+    }
+
+    /// Whether it's `default`: the package's own `comline.toml`.
+    pub fn is_default(&self) -> bool {
+        matches!(self, Variant::Named(name) if name == DEFAULT_VARIANT)
+    }
+
+    /// Its file, configuring the package in `dir`, and the file's settings:
+    /// `None` for `default` where the package has no `comline.toml`.
+    pub fn load(&self, dir: &Path) -> Result<Option<(PathBuf, ComlineToml)>> {
+        match self {
+            Variant::Named(name) => ComlineToml::load_variant(dir, name),
+            Variant::File { path, .. } => ComlineToml::load_variant_file(dir, path).map(Some),
+        }
+    }
+
+    /// What says two are one configuration of the package in `dir`: their
+    /// file, canonical, which naming a declared variant and naming its file
+    /// share.
+    fn identity(&self, dir: &Path) -> Result<Option<PathBuf>> {
+        Ok(self
+            .load(dir)?
+            .map(|(path, _)| path.canonicalize().unwrap_or(path)))
+    }
+}
+
+/// The configuration a run links of each dependency, by the name
+/// config.idp gives it.
 #[derive(Debug, Clone, Default)]
 pub struct Variants {
-    chosen: BTreeMap<String, String>,
+    chosen: BTreeMap<String, Variant>,
 }
 
 impl Variants {
-    /// A run's: `cfg`'s `[generate.variants]`, with `overrides`' over them.
-    pub fn of_run(cfg: &ComlineToml, overrides: &Overrides) -> Self {
-        let mut chosen = cfg.generate.variants.clone();
-        for (dependency, variant) in &overrides.variants {
-            chosen.insert(dependency.to_string(), variant.to_string());
+    /// A run's: `cfg`'s `[generate.variants]` (a file in `config_dir`), with
+    /// `overrides`' over them (from the current directory).
+    pub fn of_run(cfg: &ComlineToml, config_dir: &Path, overrides: &Overrides) -> Result<Self> {
+        let mut chosen: BTreeMap<String, Variant> = cfg
+            .generate
+            .variants
+            .iter()
+            .map(|(dependency, value)| (dependency.clone(), Variant::written(value, config_dir)))
+            .collect();
+        if !overrides.variants.is_empty() {
+            let here = std::env::current_dir().into_diagnostic()?;
+            for (dependency, value) in &overrides.variants {
+                chosen.insert(dependency.to_string(), Variant::written(value, &here));
+            }
         }
-        Self { chosen }
+        Ok(Self { chosen })
     }
 
-    /// The variant linked of `dependency`: the one chosen, else `default`.
-    pub fn of(&self, dependency: &str) -> &str {
-        self.chosen
-            .get(dependency)
-            .map(String::as_str)
-            .unwrap_or(DEFAULT_VARIANT)
+    /// The configuration linked of `dependency`: the one chosen, else
+    /// `default`.
+    pub fn of(&self, dependency: &str) -> Variant {
+        self.chosen.get(dependency).cloned().unwrap_or_default()
     }
 
     /// Check them against `context`'s dependency graph, as `linking` (the
     /// run's targets that link) links it: each one chosen is a dependency in
     /// it; each linked package that declares variants has one chosen, and
-    /// declares every other configuration of it a package could link; each
-    /// variant is one its package declares; and each package's variant
-    /// chooses for its own dependencies what the run does.
+    /// has no other configuration beside it a package could link that it
+    /// doesn't declare and the run doesn't name; each chosen one configures
+    /// its package; and each package's configuration chooses for its own
+    /// dependencies what the run does.
     ///
     /// A dependency every target gives a crate of (`dependency.<name>`) is
     /// linked to that crate, so neither it nor what's under it is checked.
@@ -99,8 +173,12 @@ impl Variants {
                 .find(|(dependency, _)| dependency == name)
                 .map(|(_, units)| targets::declared(units))
                 .unwrap_or_default();
+            let named = match self.chosen.get(*name) {
+                Some(Variant::File { path, .. }) => Some(path.as_path()),
+                _ => None,
+            };
             if let Some(undeclared) =
-                undeclared_configuration(dir, &declared, &languages_declared, &languages)
+                undeclared_configuration(dir, &declared, named, &languages_declared, &languages)
             {
                 return Err(undeclared.error(name));
             }
@@ -118,12 +196,26 @@ impl Variants {
             }
         }
 
-        // What each package's variant chooses of its own dependencies.
+        // Each package's configuration, and what it chooses of its own
+        // dependencies, from its file's directory.
         let mut chooses = BTreeMap::new();
         for (name, dir) in &linked {
-            let cfg = ComlineToml::load_variant(dir, self.of(name))
+            let loaded = self
+                .of(name)
+                .load(dir)
                 .wrap_err_with(|| format!("dependency `{name}`"))?;
-            chooses.insert(*name, cfg.map(|(_, cfg)| cfg.generate.variants).unwrap_or_default());
+            let theirs: BTreeMap<String, Variant> = match loaded {
+                Some((file, cfg)) => {
+                    let base = file.parent().unwrap_or(dir);
+                    cfg.generate
+                        .variants
+                        .iter()
+                        .map(|(dependency, value)| (dependency.clone(), Variant::written(value, base)))
+                        .collect()
+                }
+                None => BTreeMap::new(),
+            };
+            chooses.insert(*name, theirs);
         }
 
         // Each dependency of a dependency, as the graph's chains have them.
@@ -134,10 +226,14 @@ impl Variants {
             let theirs = chooses
                 .get(by.as_str())
                 .and_then(|chosen| chosen.get(name))
-                .map(String::as_str)
-                .unwrap_or(DEFAULT_VARIANT);
+                .cloned()
+                .unwrap_or_default();
             let ours = self.of(name);
-            if theirs != ours {
+            let dir = dirs[name.as_str()];
+            let same = theirs == ours
+                || theirs.identity(dir).wrap_err_with(|| format!("dependency `{by}`"))?
+                    == ours.identity(dir)?;
+            if !same {
                 return Err(miette!(
                     "dependency `{by}` (variant `{}`) links `{name}` as its variant `{theirs}`, and \
                      this generation links `{ours}`: a package is linked as one variant, or `{by}`'s \
@@ -176,22 +272,24 @@ impl Undeclared {
     }
 }
 
-/// A file in the package's directory `dir`, other than its `comline.toml`
-/// and the variants it declares (`declared`), that configures the package
-/// with a target a package could link in one of `languages`: `mode =
-/// "lib"`, `dependencies = "link"`, the latest version only. A file that
-/// isn't a `comline.toml` (a `Cargo.toml`, say) or configures another
-/// package isn't one.
+/// A file in the package's directory `dir`, other than its `comline.toml`,
+/// the variants it declares (`declared`) and the file the run names
+/// (`named`), that configures the package with a target a package could
+/// link in one of `languages`: `mode = "lib"`, `dependencies = "link"`, the
+/// latest version only. A file that isn't a `comline.toml` (a `Cargo.toml`,
+/// say) or configures another package isn't one.
 fn undeclared_configuration(
     dir: &Path,
     declared: &BTreeMap<String, String>,
+    named: Option<&Path>,
     languages_declared: &[config::DeclaredLang],
     languages: &[&str],
 ) -> Option<Undeclared> {
     let canonical = |path: &Path| path.canonicalize().ok();
-    let known: Vec<PathBuf> = std::iter::once(FILE_NAME)
-        .chain(declared.values().map(String::as_str))
-        .filter_map(|file| canonical(&dir.join(file)))
+    let known: Vec<PathBuf> = std::iter::once(dir.join(FILE_NAME))
+        .chain(declared.values().map(|file| dir.join(file)))
+        .chain(named.map(Path::to_path_buf))
+        .filter_map(|path| canonical(&path))
         .collect();
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -258,5 +356,19 @@ mod tests {
         assert_eq!(suggested_name("Fast Build.toml"), "fast-build");
         assert_eq!(suggested_name("comline.2.toml"), "v-2");
         assert_eq!(suggested_name("comline.default.toml"), "v-default");
+    }
+
+    #[test]
+    fn a_value_ending_in_toml_is_a_file_from_where_it_was_written() {
+        let base = Path::new("/work/app");
+        assert_eq!(Variant::written("async", base), Variant::Named("async".into()));
+        assert_eq!(
+            Variant::written("../b/comline.b2.toml", base),
+            Variant::File {
+                path: PathBuf::from("/work/b/comline.b2.toml"),
+                shown: "../b/comline.b2.toml".into(),
+            }
+        );
+        assert!(Variant::default().is_default());
     }
 }
