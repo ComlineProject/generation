@@ -25,6 +25,7 @@ use comline_codegen::{
 };
 use comline_core::diagnostics::{Diagnostic, Severity};
 use comline_core::package::build;
+use comline_core::package::config::dependency::DependencyConfig;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
 use comline_core::schema::ir::frozen::schema_ir_hash;
@@ -294,13 +295,29 @@ fn check_links(plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Linked, each dependency's crate carries the packages it depends on
+/// itself: the ones core brought in only for them (core#345), which this
+/// package doesn't declare, leave the request, schemas and provenance both.
+fn without_transitive(request: &mut GenerateRequest, context: &ProjectContext) -> Result<()> {
+    let declared = DependencyConfig::parse_dependencies(&context.config.assignments)
+        .map_err(|e| miette!("config.idp's dependencies: {e}"))?;
+    let transitive = |provenance: Option<&Provenance>| {
+        matches!(provenance, Some(Provenance::Dependency(name)) if !declared.contains_key(name))
+    };
+    let provenance = std::mem::take(&mut request.provenance);
+    request.schemas.retain(|(namespace, _)| !transitive(provenance.get(namespace)));
+    request.provenance = provenance.into_iter().filter(|(_, p)| !transitive(Some(p))).collect();
+    Ok(())
+}
+
 /// Refuse `request` when an inlined dependency's schema imports from a
-/// package the dependency depends on (core#345): only a package's own
-/// schemas reach its consumers, so the import names no schema the request
-/// has, and the generator would fail on it without saying why. Resolved as
-/// the generators resolve them: within the dependency first, then as
-/// written, which finds `std`, and a package this one declares too under the
-/// same name.
+/// package that isn't in the request, before the generator fails on it
+/// without saying why. Core brings the packages a dependency depends on into
+/// a package's working tree (core#345), but a version from the history holds
+/// only what its build stored at its root: the package's own schemas and its
+/// dependencies'. Resolved as the generators resolve them: within the
+/// dependency first, then as written, which finds `std` and the other
+/// packages.
 fn refuse_missing_imports(request: &GenerateRequest, language: &str) -> Result<()> {
     let has = |namespace: &str| request.schemas.iter().any(|(n, _)| n == namespace);
     let mut missing = Vec::new();
@@ -335,9 +352,9 @@ fn refuse_missing_imports(request: &GenerateRequest, language: &str) -> Result<(
         return Ok(());
     }
     Err(miette!(
-        "target `{language}`: {}, from a package it depends on itself. Only a package's own \
-         schemas reach its consumers, so inlined generation has nothing to resolve that against \
-         yet (core#345). Link dependencies instead (`dependencies = \"link\"`), which generates \
+        "target `{language}`: {}, from a package it depends on itself, which this version of \
+         the package doesn't hold: a version from the history has only its own schemas and its \
+         dependencies'. Link dependencies instead (`dependencies = \"link\"`), which generates \
          each from its own package, or declare that package as a dependency of this one too, \
          under the same name",
         missing.join("; "),
@@ -755,6 +772,9 @@ fn generate_into(
                 .map_err(|e| miette!("target `{}`: {e}", t.language))?;
             if let Some(name) = overrides.package_name.or(t.package_name.as_deref()) {
                 request.package.name = name.to_string();
+            }
+            if t.link_dependencies {
+                without_transitive(&mut request, &context)?;
             }
             refuse_missing_imports(&request, &t.language)?;
             // What there is to know about this target before it generates:
@@ -2010,10 +2030,10 @@ mod tests {
     }
 
     /// core#345: inlined, `shared`'s import from its own dependency `base`
-    /// names no schema the request has. Refused by name, before the generator
-    /// fails on it; resolved once the package declares `base` too.
+    /// is generated with it, as a module of its own; linked, `base` is
+    /// `shared`'s crate's to carry.
     #[test]
-    fn an_inlined_dependencys_import_from_its_own_dependency_is_refused_by_name() {
+    fn an_inlined_dependencys_own_dependency_is_generated_with_it() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         named(&dir.join("base"), "base", "0003", &[], "");
@@ -2037,23 +2057,29 @@ mod tests {
         let app = dir.join("app");
         named(&app, "app", "0001", &[("shared", "../shared")], "");
 
-        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
-        assert!(
-            error.contains(
-                "dependency `shared` imports `base::units::Coord` (in `shared::geo`), from a package \
-                 it depends on itself"
-            ),
-            "{error}"
-        );
-        assert!(error.contains("dependencies = \"link\""), "{error}");
+        let inlined = plan(&app, &Overrides::default()).unwrap();
+        let schemas: BTreeSet<_> = inlined.files().filter_map(|file| file.schema.clone()).collect();
+        assert!(schemas.contains("shared/geo"), "{schemas:?}");
+        assert!(schemas.contains("base/units"), "{schemas:?}");
 
-        named(
-            &app,
-            "app",
-            "0001",
-            &[("base", "../base"), ("shared", "../shared")],
-            "",
-        );
-        plan(&app, &Overrides::default()).unwrap();
+        // Linked: `base` is generated for `shared`'s crate, not `app`'s.
+        for (dir, name, id, dependencies) in [
+            (dir.join("base"), "base", "0003", vec![]),
+            (dir.join("shared"), "shared", "0002", vec![("base", "../base")]),
+            (app.clone(), "app", "0001", vec![("shared", "../shared")]),
+        ] {
+            named(&dir, name, id, &dependencies, LINKED);
+            if name != "app" {
+                write(&plan(&dir, &Overrides::default()).unwrap());
+            }
+        }
+        let linked = plan(&app, &Overrides::default()).unwrap();
+        let own: BTreeSet<_> = linked.targets[0]
+            .versions
+            .iter()
+            .flat_map(|version| &version.files)
+            .filter_map(|file| file.schema.clone())
+            .collect();
+        assert!(!own.iter().any(|schema| schema.starts_with("base")), "{own:?}");
     }
 }
