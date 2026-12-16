@@ -189,8 +189,9 @@ impl Variants {
                     .collect::<Vec<_>>();
                 return Err(miette!(
                     "dependency `{name}` has variants {}, and the package's code is generated \
-                     against one of them: choose it, `{name} = \"<variant>\"` in \
-                     `[generate.variants]` or `--variant {name}=<variant>`",
+                     against one of them: choose one, or a configuration file of `{name}`\n\
+                     in {FILE_NAME}: `[generate.variants] {name} = \"<variant | path.toml>\"`\n\
+                     for one run: `--variant {name}=<variant | path.toml>`",
                     names.join(", "),
                 ));
             }

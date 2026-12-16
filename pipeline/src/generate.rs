@@ -1836,7 +1836,9 @@ mod tests {
         assert!(
             error.contains(
                 "dependency `shared` has variants `default`, `async`, and the package's code is \
-                 generated against one of them: choose it"
+                 generated against one of them: choose one, or a configuration file of `shared`\n\
+                 in comline.toml: `[generate.variants] shared = \"<variant | path.toml>\"`\n\
+                 for one run: `--variant shared=<variant | path.toml>`"
             ),
             "{error}"
         );
