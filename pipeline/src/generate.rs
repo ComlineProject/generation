@@ -42,6 +42,7 @@ use crate::linking::{
     DEPS_DIR,
 };
 use crate::locate::Located;
+use crate::variants::Variants;
 use crate::versions::{expand_versions, facts_for, FactsSource, Version, WorkingTree};
 
 /// An external generator, as its host opened and described it.
@@ -245,7 +246,7 @@ pub fn generate_package(
     host: &mut dyn Host,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
-    generate_into(located, overrides, registry, host, None, &mut plan)?;
+    generate_into(located, overrides, registry, host, None, None, &mut plan)?;
     check_links(&plan)?;
     Ok(plan)
 }
@@ -373,13 +374,15 @@ enum Source {
 
 /// [`generate_package`], adding to `plan`. `linking` is where the crates of a
 /// package's linked dependencies go, when this package is one of them: its
-/// own go beside it, each package once.
+/// own go beside it, each package once. `variants` are the run's, when this
+/// package is generated for another; else they're this file's, checked.
 fn generate_into(
     located: Located,
     overrides: &Overrides,
     registry: &Registry,
     host: &mut dyn Host,
     mut linking: Option<&mut Linking>,
+    variants: Option<&Variants>,
     plan: &mut Plan,
 ) -> Result<()> {
     // The file's paths are from `config_dir`; the package is read from
@@ -466,6 +469,20 @@ fn generate_into(
             t.timeout = linking.timeout;
         }
     }
+
+    // The variant of each dependency the run links: chosen by the file it
+    // starts from, checked against the whole dependency graph once, and the
+    // same for every package it generates.
+    let variants = match variants {
+        Some(variants) => variants.clone(),
+        None => {
+            let variants = Variants::of_run(&cfg, overrides);
+            if resolved_targets.iter().any(|t| t.link_dependencies) {
+                variants.check(&context)?;
+            }
+            variants
+        }
+    };
 
     for t in &resolved_targets {
         let mode = t.mode;
@@ -581,7 +598,8 @@ fn generate_into(
             warnings,
         } = match &linking_here {
             Some(linking) => {
-                let plan_links = || plan_links(package_dir, &context, t, &from, &linking.dir);
+                let plan_links =
+                    || plan_links(package_dir, &context, t, &from, &linking.dir, &variants);
                 if host.quiet() {
                     tracing::subscriber::with_default(
                         tracing::subscriber::NoSubscriber::default(),
@@ -612,6 +630,7 @@ fn generate_into(
                             plan: &mut *plan,
                             language: &t.language,
                             from: &from,
+                            variants: &variants,
                         },
                         &linked,
                         &dirs,
@@ -668,7 +687,7 @@ fn generate_into(
                         own.name,
                         own.root.display()
                     )));
-                    to_regenerate.push(own.dir.clone());
+                    to_regenerate.push((own.dir.clone(), own.variant.clone()));
                     own_links.push((own, None));
                 }
                 Err(why) => {
@@ -912,15 +931,16 @@ fn generate_into(
 
         if let Some(linking) = linking_here {
             for dependency in to_generate {
-                generate_linked(registry, host, linking, dependency, &t.language, plan)?;
+                generate_linked(registry, host, linking, dependency, &t.language, &variants, plan)?;
             }
         }
-        for dir in to_regenerate {
+        for (dir, variant) in to_regenerate {
             let overrides = Overrides {
                 target: Some(&t.language),
                 ..Overrides::default()
             };
-            generate_into(Located::own(&dir)?, &overrides, registry, host, None, plan)
+            let located = Located::variant(&dir, &variant)?;
+            generate_into(located, &overrides, registry, host, None, Some(&variants), plan)
                 .wrap_err_with(|| format!("generating `{}`", dir.display()))?;
         }
         // What an earlier run left under this target's `deps/` that this one
@@ -955,6 +975,7 @@ fn generate_linked(
     linking: &mut Linking,
     krate: LinkedCrate,
     language: &str,
+    variants: &Variants,
     plan: &mut Plan,
 ) -> Result<()> {
     let out = match linking.claim(&krate)? {
@@ -962,7 +983,7 @@ fn generate_linked(
         Claim::Done => return Ok(()),
         Claim::Taken { source, name } => {
             return same_crate(
-                registry, host, linking, &krate, &source, &name, language, plan,
+                registry, host, linking, &krate, &source, &name, language, variants, plan,
             )
         }
     };
@@ -973,11 +994,12 @@ fn generate_linked(
         ..crate_overrides(language, &out)
     };
     generate_into(
-        Located::own(&krate.source)?,
+        Located::variant(&krate.source, &krate.variant)?,
         &overrides,
         registry,
         host,
         Some(linking),
+        Some(variants),
         plan,
     )
     .wrap_err_with(|| format!("generating the crate of dependency `{}`", krate.name))
@@ -996,6 +1018,7 @@ fn same_crate(
     source: &Path,
     first: &str,
     language: &str,
+    variants: &Variants,
     plan: &Plan,
 ) -> Result<()> {
     let out = linking.out(&krate.package)?;
@@ -1007,11 +1030,12 @@ fn same_crate(
         .map(crate_files);
     let mut scratch = Plan::default();
     generate_into(
-        Located::own(&krate.source)?,
+        Located::variant(&krate.source, &krate.variant)?,
         &crate_overrides(language, &out),
         registry,
         &mut Muted(host),
         Some(&mut linking.clone()),
+        Some(variants),
         &mut scratch,
     )
     .wrap_err_with(|| format!("generating the crate of dependency `{}`", krate.name))?;
@@ -1065,6 +1089,8 @@ struct Copying<'a> {
     language: &'a str,
     /// Where the manifest's paths are written from.
     from: &'a Path,
+    /// The run's: which variant of the dependency is copied.
+    variants: &'a Variants,
 }
 
 /// The packages `gv`, a built version, links its dependencies to: the
@@ -1086,6 +1112,7 @@ fn version_links(
         plan,
         language,
         from,
+        variants,
     } = copying;
     let version = &gv.package_version;
     let mut version_linked = linked.clone();
@@ -1126,6 +1153,7 @@ fn version_links(
                     &build,
                     language,
                     version,
+                    variants,
                 )?;
                 linking.copies.insert(key, hash.clone());
                 hash
@@ -1158,7 +1186,9 @@ fn generate_copy(
     build: &str,
     language: &str,
     version: &str,
+    variants: &Variants,
 ) -> Result<String> {
+    let variant = variants.of(name);
     let versions = VersionSpec::List(vec![build.to_string()]);
     let context = || format!("generating dependency `{name}` as its build {build} had it");
 
@@ -1167,7 +1197,7 @@ fn generate_copy(
     let scratch_out = linking.out(&format!("{package}@{build}"))?;
     let mut scratch = Plan::default();
     generate_into(
-        Located::own(dir)?,
+        Located::variant(dir, variant)?,
         &Overrides {
             package_versions: Some(versions.clone()),
             ..crate_overrides(language, &scratch_out)
@@ -1175,6 +1205,7 @@ fn generate_copy(
         registry,
         &mut Muted(&mut *host),
         Some(&mut linking.clone()),
+        Some(variants),
         &mut scratch,
     )
     .wrap_err_with(context)?;
@@ -1195,6 +1226,7 @@ fn generate_copy(
         name: name.to_string(),
         package: copy.clone(),
         source: dir.to_path_buf(),
+        variant: variant.to_string(),
     };
     // A crate named by what it generates is the same crate whoever claimed
     // the name.
@@ -1205,7 +1237,7 @@ fn generate_copy(
             &build[..build.len().min(8)],
         )));
         generate_into(
-            Located::own(dir)?,
+            Located::variant(dir, variant)?,
             &Overrides {
                 package_versions: Some(versions),
                 package_name: Some(&copy),
@@ -1214,6 +1246,7 @@ fn generate_copy(
             registry,
             host,
             Some(linking),
+            Some(variants),
             plan,
         )
         .wrap_err_with(context)?;
@@ -1755,6 +1788,200 @@ mod tests {
         std::fs::write(shared.join(config::FILE_NAME), one).unwrap();
         let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
         assert!(error.contains("hasn't been generated"), "{error}");
+    }
+
+    /// The error and each cause under it, as one line.
+    fn chain(error: miette::Report) -> String {
+        error.chain().map(ToString::to_string).collect::<Vec<_>>().join(": ")
+    }
+
+    /// `[variants]`: `async`, generating `shared-async` into
+    /// `generated/async/`, declared in `shared`'s own file.
+    fn shared_with_an_async_variant(shared: &Path) {
+        std::fs::write(
+            shared.join(config::FILE_NAME),
+            format!("{LINKED}\n[variants]\nasync = \"comline.async.toml\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            shared.join("comline.async.toml"),
+            format!("{LINKED}out = \"generated/async\"\npackage_name = \"shared-async\"\n"),
+        )
+        .unwrap();
+    }
+
+    /// generation#205: a package linking a dependency links the variant its
+    /// generation chooses, as that variant's file generates it, and its
+    /// `default` (its own file) otherwise.
+    #[test]
+    fn a_dependency_is_linked_as_the_variant_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        shared_with_an_async_variant(&shared);
+        let async_file = shared.join("comline.async.toml");
+        write(
+            &generate_package(
+                Located::file(&async_file).unwrap(),
+                &Overrides::default(),
+                &registry(with_names),
+                &mut Recorder::default(),
+            )
+            .unwrap(),
+        );
+
+        // Not chosen: `default`, which isn't generated.
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("hasn't been generated"), "{error}");
+
+        // Chosen in `[generate.variants]`, or with `--variant`: `async`'s crate.
+        let async_root = absolute(&shared.join("generated/async/rust")).unwrap();
+        let chosen = format!("{LINKED}\n[generate.variants]\nshared = \"async\"\n");
+        std::fs::write(app.join(config::FILE_NAME), &chosen).unwrap();
+        let generate = |overrides: &Overrides| {
+            generate_package(
+                Located::find(&app).unwrap(),
+                overrides,
+                &registry(with_names),
+                &mut Recorder::default(),
+            )
+            .unwrap()
+        };
+        let linked = generate(&Overrides::default());
+        assert_eq!(linked.targets[0].links[0].root, async_root);
+        assert_eq!(
+            names(&linked, &app.join("generated/rust")),
+            "package app\nlinks shared = shared-async\n"
+        );
+
+        std::fs::write(app.join(config::FILE_NAME), LINKED).unwrap();
+        let flagged = generate(&Overrides {
+            variants: vec![("shared", "async")],
+            ..Overrides::default()
+        });
+        assert_eq!(flagged.targets[0].links[0].root, async_root);
+
+        // `--generate-deps` generates the variant's crate, from its file.
+        std::fs::remove_dir_all(&async_root).unwrap();
+        let regenerated = generate(&Overrides {
+            variants: vec![("shared", "async")],
+            generate_dependencies: true,
+            ..Overrides::default()
+        });
+        assert!(regenerated.files().any(|f| f.dest == async_root.join("names")));
+        assert_eq!(
+            names(&regenerated, &async_root),
+            "package shared-async\n"
+        );
+    }
+
+    /// `base`, `shared` depending on it, and `app` depending on both, by
+    /// path, each generating a crate of its own: `base` reached two ways.
+    fn diamond(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let (app, shared) = app_and_shared(dir);
+        let base = dir.join("base");
+        package(&base, LINKED);
+        let named = |name: &str, id: &str| {
+            CONFIG
+                .replace("congregation app", &format!("congregation {name}"))
+                .replace("0001", id)
+        };
+        std::fs::write(base.join("config.idp"), named("base", "0003")).unwrap();
+        std::fs::write(
+            shared.join("config.idp"),
+            format!(
+                "{}\ndependencies = {{\n    base = {{ path = \"../base\" }}\n}}\n",
+                named("shared", "0002")
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("config.idp"),
+            format!(
+                "{CONFIG}\ndependencies = {{\n    shared = {{ path = \"../shared\" }}\n    \
+                 base = {{ path = \"../base\" }}\n}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join(config::FILE_NAME),
+            format!("{LINKED}\n[variants]\nasync = \"comline.async.toml\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("comline.async.toml"),
+            format!("{LINKED}out = \"generated/async\"\npackage_name = \"base-async\"\n"),
+        )
+        .unwrap();
+        (app, shared, base)
+    }
+
+    /// One variant of a package per generation: a variant choosing another
+    /// for its own dependency than the run does is refused before anything
+    /// is linked, as are a variant or a dependency that isn't there.
+    #[test]
+    fn a_generation_links_one_variant_of_each_package_across_the_graph() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared, base) = diamond(temp.path());
+        let app_choosing = |variants: &str| {
+            std::fs::write(
+                app.join(config::FILE_NAME),
+                format!("{LINKED}\n[generate.variants]\n{variants}"),
+            )
+            .unwrap();
+            chain(plan(&app, &Overrides::default()).unwrap_err())
+        };
+
+        // `shared` links `base`'s `async`; `app` links its `default`.
+        std::fs::write(
+            shared.join(config::FILE_NAME),
+            format!("{LINKED}\n[generate.variants]\nbase = \"async\"\n"),
+        )
+        .unwrap();
+        let error = app_choosing("");
+        assert!(
+            error.contains(
+                "dependency `shared` (variant `default`) links `base` as its variant `async`, and \
+                 this generation links `default`"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("Choose `base = \"async\"` in `[generate.variants]`"), "{error}");
+
+        // Agreeing, it goes on to link (and, nothing generated, refuses so).
+        let error = app_choosing("base = \"async\"\n");
+        assert!(error.contains("hasn't been generated"), "{error}");
+        assert!(!error.contains("links `base`"), "{error}");
+
+        // A variant `base` doesn't declare, and a package that isn't there.
+        let error = app_choosing("base = \"fast\"\n");
+        assert!(error.contains("dependency `base`"), "{error}");
+        assert!(
+            error.contains("has no variant `fast`: it has `default`, `async`"),
+            "{error}"
+        );
+        let error = app_choosing("base = \"async\"\nnope = \"async\"\n");
+        assert!(
+            error.contains(
+                "`[generate.variants]` chooses a variant of `nope`, which isn't a dependency"
+            ),
+            "{error}"
+        );
+
+        // A variant's file declaring variants, or configuring another package.
+        std::fs::write(
+            base.join("comline.async.toml"),
+            format!("{LINKED}\n[variants]\nmore = \"more.toml\"\n"),
+        )
+        .unwrap();
+        let error = app_choosing("base = \"async\"\n");
+        assert!(error.contains("declares variants of its own"), "{error}");
+        std::fs::write(
+            base.join("comline.async.toml"),
+            format!("package = \"../shared\"\n{LINKED}"),
+        )
+        .unwrap();
+        let error = app_choosing("base = \"async\"\n");
+        assert!(error.contains("configures another package"), "{error}");
     }
 
     #[test]

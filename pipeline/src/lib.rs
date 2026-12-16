@@ -25,6 +25,7 @@ pub mod generate;
 pub mod history;
 pub mod linking;
 pub mod locate;
+pub mod variants;
 pub mod versions;
 
 pub use error::{ConfigError, HistoryError};

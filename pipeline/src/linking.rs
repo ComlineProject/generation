@@ -31,6 +31,7 @@ use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
 use crate::error::core_err;
 use crate::history;
+use crate::variants::Variants;
 
 /// The directory a package's linked dependencies' crates are generated into,
 /// beside its own output: `<crate>/deps/<package>/`.
@@ -78,6 +79,9 @@ pub struct LinkedCrate {
     pub package: String,
     /// The dependency's directory: its own, or its git checkout.
     pub source: PathBuf,
+    /// Its variant the run links ([`Variants`]): the file it's generated
+    /// with.
+    pub variant: String,
 }
 
 impl Linking {
@@ -194,6 +198,8 @@ pub struct OwnOutput {
     pub target: ResolvedTarget,
     /// The crate's root, absolute: the target's `lib_root`.
     pub root: PathBuf,
+    /// Its variant the run links ([`Variants`]), whose file has `target`.
+    pub variant: String,
 }
 
 /// For each dependency the package declares, the package it's linked to,
@@ -201,7 +207,8 @@ pub struct OwnOutput {
 /// `dependency.<name>` points at; for a path dependency with a target of
 /// its own that a package can link ([`own_target`]), the crate that target
 /// generates; or else the crate generated for it under `dir`, which is
-/// returned to generate. Paths are written from `from`.
+/// returned to generate. Each is the variant `variants` links of it. Paths
+/// are written from `from`.
 ///
 /// Resolving a dependency fetches a git one into the shared cache; core
 /// reports what it does through `tracing`.
@@ -211,6 +218,7 @@ pub fn plan_links(
     t: &ResolvedTarget,
     from: &Path,
     dir: &Path,
+    variants: &Variants,
 ) -> Result<Links> {
     let declared = DependencyConfig::parse_dependencies(&context.config.assignments)
         .map_err(|e| miette!("config.idp's dependencies: {e}"))?;
@@ -243,16 +251,24 @@ pub fn plan_links(
             .map_err(|e| core_err(&format!("dependency `{name}` doesn't resolve"), e))?;
         // Its crate's name, as its own generation names it.
         let package = request::package_name(&resolved.context.config.name.value);
+        let variant = variants.of(&name).to_string();
 
         let is_path = matches!(
             dependency.source,
             comline_core::package::config::dependency::DependencySource::Path { .. }
         );
         if is_path {
-            match own_target(&resolved, &t.language) {
+            match own_target(&resolved, &t.language, &variant) {
                 Err(candidates) => {
                     let dir = plain(&absolute(&resolved.resolved_path)?);
-                    return Err(ambiguous_own_target(&name, &t.language, &package, &dir, &candidates)?);
+                    return Err(ambiguous_own_target(
+                        &name,
+                        &t.language,
+                        &package,
+                        &variant,
+                        &dir,
+                        &candidates,
+                    )?);
                 }
                 Ok(Some(target)) => {
                     let root = plain(&absolute(&target.lib_root())?);
@@ -271,15 +287,16 @@ pub fn plan_links(
                         dir,
                         target,
                         root,
+                        variant,
                     });
                     continue;
                 }
                 Ok(None) => links.warnings.push(format!(
                     "dependency `{name}` has no `{}` target a package can link (`mode = \"lib\"`, \
-                     `dependencies = \"link\"`, the latest version only) in its {}, so it gets a crate \
+                     `dependencies = \"link\"`, the latest version only) in {}, so it gets a crate \
                      of its own under `{DEPS_DIR}/`, whose types won't match another package's copy",
                     t.language,
-                    config::FILE_NAME,
+                    variant_file(&variant),
                 )),
             }
         }
@@ -300,6 +317,7 @@ pub fn plan_links(
             name,
             package,
             source: resolved.resolved_path,
+            variant,
         });
     }
 
@@ -309,9 +327,10 @@ pub fn plan_links(
 /// The target of `dependency`'s own `comline.toml` that generates a crate
 /// for `language` a package can link: `mode = "lib"`, `dependencies =
 /// "link"` (inlining its own dependencies would put their types under it,
-/// where the package's code doesn't look), and the latest version only. A
-/// file in its directory that names another package isn't its own
-/// ([`ComlineToml::load_own`]).
+/// where the package's code doesn't look), and the latest version only. Of
+/// its variant `variant`'s file ([`ComlineToml::load_variant`]): its own
+/// `comline.toml` for `default`, where a file that names another package
+/// isn't its own.
 ///
 /// More than one such target is an error, with each of them: they're
 /// different packages (a Cargo workspace holds one per name), and the
@@ -321,11 +340,14 @@ pub fn plan_links(
 pub fn own_target(
     dependency: &ResolvedDependency,
     language: &str,
+    variant: &str,
 ) -> std::result::Result<Option<ResolvedTarget>, Vec<ResolvedTarget>> {
     let dir = &dependency.resolved_path;
-    let Some(cfg) = ComlineToml::load_own(dir).ok().flatten() else {
+    let Some((file, cfg)) = ComlineToml::load_variant(dir, variant).ok().flatten() else {
         return Ok(None);
     };
+    // Its paths are from the file's directory.
+    let file_dir = file.parent().unwrap_or(dir);
     let Some(frozen) = dependency.context.config_frozen.as_deref() else {
         return Ok(None);
     };
@@ -334,7 +356,7 @@ pub fn own_target(
         target: Some(language),
         ..Overrides::default()
     };
-    let Ok(resolved) = config::resolve(&cfg, &declared, dir, &overrides) else {
+    let Ok(resolved) = config::resolve(&cfg, &declared, file_dir, &overrides) else {
         return Ok(None);
     };
     let mut linkable: Vec<ResolvedTarget> = resolved
@@ -351,11 +373,13 @@ pub fn own_target(
 /// Why a dependency with several targets a package can link
 /// ([`own_target`]) isn't linked to any: each one, as its crate's name
 /// (`package` when the target sets no `package_name`) and where it's
-/// generated, from the dependency's directory `dir`.
+/// generated, from the dependency's directory `dir`; in its variant
+/// `variant`'s file.
 fn ambiguous_own_target(
     name: &str,
     language: &str,
     package: &str,
+    variant: &str,
     dir: &Path,
     candidates: &[ResolvedTarget],
 ) -> Result<miette::Report> {
@@ -366,15 +390,24 @@ fn ambiguous_own_target(
         each.push(format!("`{krate}` (at `{root}`)"));
     }
     Ok(miette!(
-        "dependency `{name}` has {} `{language}` targets a package can link in its {}: {}. \
-         Which one the package's code is generated against isn't picked for it: link one with \
-         `[generate.target.dependency.{name}]` (`path` to its crate, `package` its name), or leave \
-         one such target in the dependency's {}",
+        "dependency `{name}` has {} `{language}` targets a package can link in {}: {}. \
+         Which one the package's code is generated against isn't picked for it: leave one such \
+         target in that file, giving the others variants of their own (`[variants]` in the \
+         dependency's {}) to choose with `[generate.variants]`, or link one with \
+         `[generate.target.dependency.{name}]` (`path` to its crate, `package` its name)",
         candidates.len(),
-        config::FILE_NAME,
+        variant_file(variant),
         each.join(", "),
         config::FILE_NAME,
     ))
+}
+
+/// A dependency's variant `variant`'s file, as a message names it.
+fn variant_file(variant: &str) -> String {
+    match variant {
+        config::DEFAULT_VARIANT => format!("its {}", config::FILE_NAME),
+        variant => format!("its variant `{variant}`'s file"),
+    }
 }
 
 /// The record of `own`'s crate, when it's current: it was generated, no file
@@ -615,6 +648,7 @@ mod tests {
             name: "claimed".into(),
             package: "claimed".into(),
             source: dir.path().to_path_buf(),
+            variant: config::DEFAULT_VARIANT.into(),
         };
         std::fs::create_dir_all(deps.join("claimed")).unwrap();
         linking.claim(&claimed).unwrap();
@@ -648,6 +682,7 @@ mod tests {
             name: "shared".into(),
             package: "shared".into(),
             source: source.to_path_buf(),
+            variant: config::DEFAULT_VARIANT.into(),
         };
 
         let mut linking = Linking::new(dir.path().join("deps"), &target());
