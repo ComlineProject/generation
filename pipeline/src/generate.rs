@@ -476,9 +476,11 @@ fn generate_into(
     let variants = match variants {
         Some(variants) => variants.clone(),
         None => {
-            let variants = Variants::of_run(&cfg, overrides);
-            if resolved_targets.iter().any(|t| t.link_dependencies) {
-                variants.check(&context)?;
+            let variants = Variants::of_run(&cfg, config_dir, overrides)?;
+            let linking: Vec<&config::ResolvedTarget> =
+                resolved_targets.iter().filter(|t| t.link_dependencies).collect();
+            if !linking.is_empty() {
+                variants.check(&context, &linking)?;
             }
             variants
         }
@@ -1197,7 +1199,7 @@ fn generate_copy(
     let scratch_out = linking.out(&format!("{package}@{build}"))?;
     let mut scratch = Plan::default();
     generate_into(
-        Located::variant(dir, variant)?,
+        Located::variant(dir, &variant)?,
         &Overrides {
             package_versions: Some(versions.clone()),
             ..crate_overrides(language, &scratch_out)
@@ -1226,7 +1228,7 @@ fn generate_copy(
         name: name.to_string(),
         package: copy.clone(),
         source: dir.to_path_buf(),
-        variant: variant.to_string(),
+        variant: variant.clone(),
     };
     // A crate named by what it generates is the same crate whoever claimed
     // the name.
@@ -1237,7 +1239,7 @@ fn generate_copy(
             &build[..build.len().min(8)],
         )));
         generate_into(
-            Located::variant(dir, variant)?,
+            Located::variant(dir, &variant)?,
             &Overrides {
                 package_versions: Some(versions),
                 package_name: Some(&copy),
@@ -1829,8 +1831,20 @@ mod tests {
             .unwrap(),
         );
 
-        // Not chosen: `default`, which isn't generated.
+        // Not chosen: refused, naming each; `default` is chosen by name.
         let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "dependency `shared` has variants `default`, `async`, and the package's code is \
+                 generated against one of them: choose it"
+            ),
+            "{error}"
+        );
+        let default = Overrides {
+            variants: vec![("shared", "default")],
+            ..Overrides::default()
+        };
+        let error = plan(&app, &default).unwrap_err().to_string();
         assert!(error.contains("hasn't been generated"), "{error}");
 
         // Chosen in `[generate.variants]`, or with `--variant`: `async`'s crate.
@@ -1931,13 +1945,15 @@ mod tests {
             chain(plan(&app, &Overrides::default()).unwrap_err())
         };
 
-        // `shared` links `base`'s `async`; `app` links its `default`.
+        // `shared` links `base`'s `async`; `app` chooses nothing, then `default`.
         std::fs::write(
             shared.join(config::FILE_NAME),
             format!("{LINKED}\n[generate.variants]\nbase = \"async\"\n"),
         )
         .unwrap();
         let error = app_choosing("");
+        assert!(error.contains("dependency `base` has variants `default`, `async`"), "{error}");
+        let error = app_choosing("base = \"default\"\n");
         assert!(
             error.contains(
                 "dependency `shared` (variant `default`) links `base` as its variant `async`, and \
@@ -1982,6 +1998,177 @@ mod tests {
         .unwrap();
         let error = app_choosing("base = \"async\"\n");
         assert!(error.contains("configures another package"), "{error}");
+    }
+
+    /// A file beside a dependency's `comline.toml` that configures it with a
+    /// target a package could link, and isn't declared as a variant, is
+    /// refused: a package linking it couldn't choose that configuration.
+    /// One that isn't a `comline.toml`, or has nothing to link, isn't.
+    #[test]
+    fn a_configuration_a_dependency_doesnt_declare_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        std::fs::write(shared.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        std::fs::write(
+            shared.join("comline.docs.toml"),
+            "[[generate.target]]\nlanguage = \"rust\"\nmode = \"code\"\n",
+        )
+        .unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("hasn't been generated"), "{error}");
+
+        let async_file = shared.join("comline.async.toml");
+        std::fs::write(
+            &async_file,
+            format!("{LINKED}out = \"generated/async\"\npackage_name = \"shared-async\"\n"),
+        )
+        .unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "dependency `shared`'s `comline.async.toml` configures it too, with a `rust` target \
+                 a package can link, and its comline.toml doesn't declare it under `[variants]`"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains("`[variants] async = \"comline.async.toml\"`"),
+            "{error}"
+        );
+
+        // Declared, it's a variant to choose.
+        shared_with_an_async_variant(&shared);
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("dependency `shared` has variants"), "{error}");
+
+        // A crate given with `dependency.<name>` is linked as it is.
+        std::fs::write(
+            app.join(config::FILE_NAME),
+            format!("{LINKED}\n[generate.target.dependency.shared]\npath = \"../given\"\n"),
+        )
+        .unwrap();
+        assert!(plan(&app, &Overrides::default()).is_ok());
+    }
+
+    /// A configuration of a dependency can be anywhere: the generation
+    /// linking it names its file, from its own (`[generate.variants]`) or
+    /// from the current directory (`--variant`), and links what it
+    /// generates. Named, an undeclared one beside the dependency's
+    /// `comline.toml` is known; the same file named or declared is one
+    /// configuration.
+    #[test]
+    fn a_dependency_is_linked_as_a_configuration_named_by_its_file_wherever_it_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let b2 = elsewhere.join("comline.b2.toml");
+        std::fs::write(
+            &b2,
+            format!(
+                "package = \"../shared\"\n{LINKED}out = \"generated/b2\"\n\
+                 package_name = \"shared-b2\"\n"
+            ),
+        )
+        .unwrap();
+        let generate = |dir: &Path, overrides: &Overrides| {
+            generate_package(
+                Located::find(dir).unwrap(),
+                overrides,
+                &registry(with_names),
+                &mut Recorder::default(),
+            )
+        };
+        write(
+            &generate_package(
+                Located::file(&b2).unwrap(),
+                &Overrides::default(),
+                &registry(with_names),
+                &mut Recorder::default(),
+            )
+            .unwrap(),
+        );
+        let b2_root = absolute(&elsewhere.join("generated/b2/rust")).unwrap();
+
+        std::fs::write(
+            app.join(config::FILE_NAME),
+            format!("{LINKED}\n[generate.variants]\nshared = \"../elsewhere/comline.b2.toml\"\n"),
+        )
+        .unwrap();
+        let linked = generate(&app, &Overrides::default()).unwrap();
+        assert_eq!(linked.targets[0].links[0].root, b2_root);
+        assert_eq!(
+            names(&linked, &app.join("generated/rust")),
+            "package app\nlinks shared = shared-b2\n"
+        );
+
+        std::fs::write(app.join(config::FILE_NAME), LINKED).unwrap();
+        let absolute_b2 = b2.to_string_lossy().into_owned();
+        let flagged = generate(
+            &app,
+            &Overrides {
+                variants: vec![("shared", &absolute_b2)],
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(flagged.targets[0].links[0].root, b2_root);
+
+        // A file configuring another package isn't one of `shared`'s.
+        let other = elsewhere.join("comline.other.toml");
+        std::fs::write(&other, format!("package = \"../app\"\n{LINKED}")).unwrap();
+        let other = other.to_string_lossy().into_owned();
+        let error = chain(
+            generate(
+                &app,
+                &Overrides {
+                    variants: vec![("shared", &other)],
+                    ..Overrides::default()
+                },
+            )
+            .unwrap_err(),
+        );
+        assert!(error.contains("configures another package"), "{error}");
+
+        // Beside `shared`'s comline.toml, undeclared: refused unless named.
+        std::fs::write(
+            shared.join("comline.b2.toml"),
+            format!("{LINKED}out = \"generated/b2\"\npackage_name = \"shared-b2\"\n"),
+        )
+        .unwrap();
+        let error = chain(generate(&app, &Overrides::default()).unwrap_err());
+        assert!(error.contains("`comline.b2.toml` configures it too"), "{error}");
+        let beside = shared.join("comline.b2.toml").to_string_lossy().into_owned();
+        let named = generate(
+            &app,
+            &Overrides {
+                variants: vec![("shared", &beside)],
+                ..Overrides::default()
+            },
+        );
+        let error = chain(named.unwrap_err());
+        assert!(error.contains("hasn't been generated"), "{error}");
+    }
+
+    /// Naming a declared variant's file is choosing that variant: the
+    /// graph agrees with a dependency that chose it by name.
+    #[test]
+    fn a_declared_variant_and_its_file_are_one_configuration() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared, _base) = diamond(temp.path());
+        std::fs::write(
+            shared.join(config::FILE_NAME),
+            format!("{LINKED}\n[generate.variants]\nbase = \"async\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join(config::FILE_NAME),
+            format!("{LINKED}\n[generate.variants]\nbase = \"../base/comline.async.toml\"\n"),
+        )
+        .unwrap();
+        let error = chain(plan(&app, &Overrides::default()).unwrap_err());
+        assert!(error.contains("hasn't been generated"), "{error}");
+        assert!(!error.contains("links `base`"), "{error}");
     }
 
     #[test]

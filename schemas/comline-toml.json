@@ -232,7 +232,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "Which variant of each dependency is linked (its own file's\n`[variants]`), by the name config.idp gives it: `[generate.variants]\nshared = \"async\"`. One per generation, across the dependency graph:\nevery package linking `shared` links that variant, and a variant\nthat chooses differently for its own dependencies is refused. Unset,\na dependency's `default`.",
+          "description": "Which variant of each dependency is linked, by the name config.idp\ngives it: one its own file declares under `[variants]`\n(`[generate.variants] shared = \"async\"`), or a file configuring it,\nwherever it is, relative to this one (`shared =\n\"../elsewhere/comline.async.toml\"`): a value ending in `.toml`. One\nper generation, across the dependency graph: every package linking\n`shared` links that configuration, and one that chooses differently\nfor its own dependencies is refused. A dependency declaring variants\nneeds one chosen; one without is linked as its own `comline.toml`.",
           "type": "object"
         },
         "wire": {

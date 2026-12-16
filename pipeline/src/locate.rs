@@ -7,13 +7,14 @@
 
 use std::path::{Path, PathBuf};
 
-use comline_codegen::config::{ComlineToml, PackageRef, PackageSource, DEFAULT_VARIANT, FILE_NAME};
+use comline_codegen::config::{ComlineToml, PackageRef, PackageSource, FILE_NAME};
 use comline_core::package::config::is_package_path;
 use comline_core::package::deps::git_checkout;
 use miette::Result;
 
 use crate::error::ConfigError;
 use crate::linking::{absolute, plain};
+use crate::variants::Variant;
 
 /// A run's settings, and the package they're for.
 #[derive(Debug)]
@@ -103,13 +104,13 @@ impl Located {
         })
     }
 
-    /// The package in `dir`, with what its variant `variant`'s file says of
-    /// it ([`ComlineToml::load_variant`]): a linked dependency's, as the run
+    /// The package in `dir`, with what its configuration `variant`'s file
+    /// says of it ([`Variant::load`]): a linked dependency's, as the run
     /// chose it. [`Located::own`] for `default`.
-    pub fn variant(dir: &Path, variant: &str) -> Result<Self> {
+    pub fn variant(dir: &Path, variant: &Variant) -> Result<Self> {
         let dir = plain(&absolute(dir)?);
-        match ComlineToml::load_variant(&dir, variant)? {
-            Some((file, toml)) if variant != DEFAULT_VARIANT => {
+        match variant.load(&dir)? {
+            Some((file, toml)) if !variant.is_default() => {
                 let file = plain(&file);
                 Ok(Self {
                     toml,

@@ -374,12 +374,15 @@ pub struct Generate {
     /// `[[generate.target]]` blocks.
     #[serde(rename = "target")]
     pub targets: Vec<Target>,
-    /// Which variant of each dependency is linked (its own file's
-    /// `[variants]`), by the name config.idp gives it: `[generate.variants]
-    /// shared = "async"`. One per generation, across the dependency graph:
-    /// every package linking `shared` links that variant, and a variant
-    /// that chooses differently for its own dependencies is refused. Unset,
-    /// a dependency's `default`.
+    /// Which variant of each dependency is linked, by the name config.idp
+    /// gives it: one its own file declares under `[variants]`
+    /// (`[generate.variants] shared = "async"`), or a file configuring it,
+    /// wherever it is, relative to this one (`shared =
+    /// "../elsewhere/comline.async.toml"`): a value ending in `.toml`. One
+    /// per generation, across the dependency graph: every package linking
+    /// `shared` links that configuration, and one that chooses differently
+    /// for its own dependencies is refused. A dependency declaring variants
+    /// needs one chosen; one without is linked as its own `comline.toml`.
     pub variants: std::collections::BTreeMap<String, String>,
 }
 
@@ -835,24 +838,48 @@ impl ComlineToml {
                 names.join(", ")
             ));
         };
-        let path = dir.join(file);
-        let cfg = Self::load_file(&path)
-            .wrap_err_with(|| format!("variant `{variant}` of the package in `{}`", dir.display()))?;
+        let shown = format!("variant `{variant}`'s `{file}`");
+        Self::load_configuration(dir, &dir.join(file), &shown).map(Some)
+    }
+
+    /// The file at `path`, wherever it is, as a configuration of the
+    /// package in `dir` that a package linking it names (`[generate.variants]
+    /// shared = "../elsewhere/comline.async.toml"`), and its settings. As a
+    /// declared variant's, the file configures that package and declares no
+    /// variants of its own.
+    pub fn load_variant_file(dir: &Path, path: &Path) -> Result<(PathBuf, Self)> {
+        let shown = format!("`{}`", path.display());
+        Self::load_configuration(dir, path, &shown)
+    }
+
+    /// The file at `path` as a configuration of the package in `dir`, that
+    /// messages call `shown`: it configures that package, and declares no
+    /// variants of its own.
+    fn load_configuration(dir: &Path, path: &Path, shown: &str) -> Result<(PathBuf, Self)> {
+        let cfg = Self::load_file(path)
+            .wrap_err_with(|| format!("{shown}, a configuration of the package in `{}`", dir.display()))?;
         let file_dir = path.parent().unwrap_or(dir);
         if !cfg.package_dir(file_dir).is_some_and(|package| same_dir(&package, dir)) {
             return Err(miette!(
-                "variant `{variant}`'s `{file}` configures another package than the one in `{}`",
+                "{shown} configures another package than the one in `{}`",
                 dir.display()
             ));
         }
         if !cfg.variants.is_empty() {
             return Err(miette!(
-                "variant `{variant}`'s `{file}` declares variants of its own: a package's \
-                 variants are declared in its {FILE_NAME}"
+                "{shown} declares variants of its own: a package's variants are declared in its \
+                 {FILE_NAME}"
             ));
         }
-        Ok(Some((path, cfg)))
+        Ok((path.to_path_buf(), cfg))
     }
+}
+
+/// Whether a `[generate.variants]` (or `--variant`) value names a
+/// configuration file rather than a variant: it ends in `.toml`, which no
+/// variant's name can.
+pub fn names_a_file(value: &str) -> bool {
+    value.ends_with(".toml")
 }
 
 /// The variant every package has: its own `comline.toml`
@@ -930,7 +957,8 @@ pub struct Overrides<'a> {
     /// dependency's crate, for an older version of the package (cli#192).
     pub package_name: Option<&'a str>,
     /// `--variant <dependency>=<variant>`: over `[generate.variants]`, by
-    /// dependency.
+    /// dependency. A value ending in `.toml` is a file configuring it,
+    /// relative to the current directory.
     pub variants: Vec<(&'a str, &'a str)>,
 }
 
