@@ -146,8 +146,9 @@ pub struct ComlineToml {
 }
 
 /// Where the package a `comline.toml` configures is: `package = "../api"`,
-/// or `package = { path = "../api" }`, the form a git or registry source
-/// will be added to.
+/// `package = { path = "../api" }`, or a commit of a git repository holding
+/// it at its root, `package = { git = "<uri>", commit = "<sha>" }`. A
+/// registry source will be added to the table.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PackageRef {
@@ -156,19 +157,62 @@ pub enum PackageRef {
     Table(PackageTable),
 }
 
-/// `package = { ... }`.
+/// `package = { ... }`: `path`, or `git` with `commit`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PackageTable {
     /// Its directory, relative to `comline.toml`.
-    pub path: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    /// A git repository holding the package at its root, fetched into the
+    /// shared cache at `commit`.
+    #[serde(default)]
+    pub git: Option<String>,
+    /// The commit of `git`: its full SHA.
+    #[serde(default)]
+    pub commit: Option<String>,
+}
+
+/// Where a [`PackageRef`] says the package is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageSource<'a> {
+    /// A directory, relative to `comline.toml`.
+    Path(&'a str),
+    /// A commit of a git repository.
+    Git { uri: &'a str, commit: &'a str },
 }
 
 impl PackageRef {
-    /// The path as written.
-    pub fn path(&self) -> &str {
+    /// Where it says the package is, or why the table doesn't say.
+    pub fn source(&self) -> std::result::Result<PackageSource<'_>, String> {
         match self {
-            PackageRef::Path(path) | PackageRef::Table(PackageTable { path }) => path,
+            PackageRef::Path(path) => Ok(PackageSource::Path(path)),
+            PackageRef::Table(PackageTable { path: Some(path), git: None, commit: None }) => {
+                Ok(PackageSource::Path(path))
+            }
+            PackageRef::Table(PackageTable { path: None, git: Some(uri), commit: Some(commit) }) => {
+                Ok(PackageSource::Git { uri, commit })
+            }
+            PackageRef::Table(PackageTable { path: None, git: Some(_), commit: None }) => {
+                Err("`package`'s `git` needs the `commit` to use".to_string())
+            }
+            PackageRef::Table(PackageTable { path: None, git: None, commit: Some(_) }) => {
+                Err("`package`'s `commit` is a commit of a `git` repository, which isn't given".to_string())
+            }
+            PackageRef::Table(PackageTable { path: None, git: None, commit: None }) => {
+                Err("`package` takes `path`, or `git` with `commit`".to_string())
+            }
+            PackageRef::Table(PackageTable { path: Some(_), .. }) => {
+                Err("`package` is a `path` or a `git` repository, not both".to_string())
+            }
+        }
+    }
+
+    /// The path as written, for a directory.
+    pub fn path(&self) -> Option<&str> {
+        match self.source() {
+            Ok(PackageSource::Path(path)) => Some(path),
+            _ => None,
         }
     }
 }
@@ -721,17 +765,22 @@ impl ComlineToml {
     }
 
     fn parse_file(text: &str, path: &Path) -> Result<Self> {
-        Self::parse(text)
+        let cfg = Self::parse(text)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to parse `{}`", path.display()))
+            .wrap_err_with(|| format!("failed to parse `{}`", path.display()))?;
+        if let Some(Err(why)) = cfg.package.as_ref().map(PackageRef::source) {
+            return Err(miette!("failed to parse `{}`: {why}", path.display()));
+        }
+        Ok(cfg)
     }
 
     /// The directory of the package this file configures, for a file in
-    /// `dir`: `package` joined to it, else `dir` itself.
-    pub fn package_dir(&self, dir: &Path) -> PathBuf {
+    /// `dir`: `package` joined to it, else `dir` itself. `None` for a package
+    /// in a git repository, which is wherever fetching it puts it.
+    pub fn package_dir(&self, dir: &Path) -> Option<PathBuf> {
         match &self.package {
-            Some(package) => dir.join(package.path()),
-            None => dir.to_path_buf(),
+            Some(package) => package.path().map(|path| dir.join(path)),
+            None => Some(dir.to_path_buf()),
         }
     }
 
@@ -745,7 +794,7 @@ impl ComlineToml {
             return Ok(None);
         }
         let cfg = Self::load(dir)?;
-        let own = cfg.package.is_none() || same_dir(&cfg.package_dir(dir), dir);
+        let own = cfg.package_dir(dir).is_some_and(|package| same_dir(&package, dir));
         Ok(own.then_some(cfg))
     }
 }
@@ -1553,13 +1602,30 @@ mod tests {
     #[test]
     fn a_file_names_its_package_as_a_path_or_a_table() {
         let dir = Path::new("client");
-        assert_eq!(parse("").package_dir(dir), dir);
+        assert_eq!(parse("").package_dir(dir), Some(dir.to_path_buf()));
         for written in ["package = \"../api\"", "package = { path = \"../api\" }"] {
             let cfg = parse(written);
-            assert_eq!(cfg.package.as_ref().map(PackageRef::path), Some("../api"));
-            assert_eq!(cfg.package_dir(dir), dir.join("../api"));
+            assert_eq!(cfg.package.as_ref().and_then(PackageRef::path), Some("../api"));
+            assert_eq!(cfg.package_dir(dir), Some(dir.join("../api")));
         }
-        assert!(toml::from_str::<ComlineToml>("package = { path = \"a\", git = \"b\" }").is_err());
+
+        let cfg = parse("package = { git = \"https://example.test/api\", commit = \"4f2c9e1\" }");
+        assert_eq!(
+            cfg.package.as_ref().map(PackageRef::source),
+            Some(Ok(PackageSource::Git { uri: "https://example.test/api", commit: "4f2c9e1" }))
+        );
+        assert_eq!(cfg.package_dir(dir), None, "wherever fetching puts it");
+
+        for (written, why) in [
+            ("package = { path = \"a\", git = \"b\", commit = \"c\" }", "not both"),
+            ("package = { git = \"b\" }", "needs the `commit`"),
+            ("package = { commit = \"c\" }", "which isn't given"),
+            ("package = {}", "takes `path`, or `git` with `commit`"),
+        ] {
+            let error = format!("{:?}", ComlineToml::parse_file(written, Path::new("comline.toml")).unwrap_err());
+            assert!(error.contains(why), "{written}: {error}");
+        }
+        assert!(toml::from_str::<ComlineToml>("package = { rev = \"c\" }").is_err(), "unknown keys");
     }
 
     #[test]

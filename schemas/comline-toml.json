@@ -247,20 +247,25 @@
           "$ref": "#/definitions/PackageTable"
         }
       ],
-      "description": "Where the package a `comline.toml` configures is: `package = \"../api\"`,\nor `package = { path = \"../api\" }`, the form a git or registry source\nwill be added to."
+      "description": "Where the package a `comline.toml` configures is: `package = \"../api\"`,\n`package = { path = \"../api\" }`, or a commit of a git repository holding\nit at its root, `package = { git = \"<uri>\", commit = \"<sha>\" }`. A\nregistry source will be added to the table."
     },
     "PackageTable": {
       "additionalProperties": false,
-      "description": "`package = { ... }`.",
+      "description": "`package = { ... }`: `path`, or `git` with `commit`.",
       "properties": {
+        "commit": {
+          "description": "The commit of `git`: its full SHA.",
+          "type": "string"
+        },
+        "git": {
+          "description": "A git repository holding the package at its root, fetched into the\nshared cache at `commit`.",
+          "type": "string"
+        },
         "path": {
           "description": "Its directory, relative to `comline.toml`.",
           "type": "string"
         }
       },
-      "required": [
-        "path"
-      ],
       "type": "object"
     },
     "Target": {

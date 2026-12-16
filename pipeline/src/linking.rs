@@ -21,7 +21,7 @@ use comline_codegen::config::{
 use comline_codegen::fingerprint::{Record, RECORD_FILE};
 use comline_codegen::{linking, protocol, request, targets};
 use comline_codegen::{LinkedPackage, Mode, PackageSource};
-use comline_core::package::config::dependency::{DependencyConfig, DEPS_CACHE_DIR};
+use comline_core::package::config::dependency::DependencyConfig;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::package::deps::{self, ResolvedDependency};
 use comline_core::schema::ir::frozen::schema_ir_hash;
@@ -203,7 +203,7 @@ pub struct OwnOutput {
 /// generates; or else the crate generated for it under `dir`, which is
 /// returned to generate. Paths are written from `from`.
 ///
-/// Resolving a dependency fetches a git one into `work_dir`'s cache; core
+/// Resolving a dependency fetches a git one into the shared cache; core
 /// reports what it does through `tracing`.
 pub fn plan_links(
     work_dir: &Path,
@@ -214,7 +214,6 @@ pub fn plan_links(
 ) -> Result<Links> {
     let declared = DependencyConfig::parse_dependencies(&context.config.assignments)
         .map_err(|e| miette!("config.idp's dependencies: {e}"))?;
-    let cache_dir = work_dir.join(DEPS_CACHE_DIR);
 
     let mut links = Links::default();
     for (name, dependency) in declared.into_iter().collect::<BTreeMap<_, _>>() {
@@ -240,7 +239,7 @@ pub fn plan_links(
             continue;
         }
 
-        let resolved = deps::resolve(&dependency, work_dir, &cache_dir)
+        let resolved = deps::resolve(&dependency, work_dir)
             .map_err(|e| core_err(&format!("dependency `{name}` doesn't resolve"), e))?;
         // Its crate's name, as its own generation names it.
         let package = request::package_name(&resolved.context.config.name.value);

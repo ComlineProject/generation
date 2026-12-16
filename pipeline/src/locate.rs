@@ -7,8 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use comline_codegen::config::{ComlineToml, FILE_NAME};
+use comline_codegen::config::{ComlineToml, PackageRef, PackageSource, FILE_NAME};
 use comline_core::package::config::is_package_path;
+use comline_core::package::deps::git_checkout;
 use miette::Result;
 
 use crate::error::ConfigError;
@@ -52,12 +53,29 @@ impl Located {
         Err(ConfigError::NotFound(start).into())
     }
 
-    /// The file at `path`, whatever it's named, and the package it names.
+    /// The file at `path`, whatever it's named, and the package it names: a
+    /// package in a git repository is fetched into the shared cache first,
+    /// unless it's there already.
     pub fn file(path: &Path) -> Result<Self> {
         let file = plain(&absolute(path)?);
         let toml = ComlineToml::load_file(&file)?;
         let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        let package = plain(&toml.package_dir(&dir));
+        let package = match toml.package.as_ref().map(PackageRef::source) {
+            Some(Ok(PackageSource::Git { uri, commit })) => {
+                let git = |why: String| ConfigError::GitPackage {
+                    file: file.clone(),
+                    uri: uri.to_string(),
+                    commit: commit.to_string(),
+                    why,
+                };
+                let checkout = git_checkout(uri, commit).map_err(|e| git(e.to_string()))?;
+                if !is_package_path(&checkout) {
+                    return Err(git("there's no config.idp at the repository's root".to_string()).into());
+                }
+                checkout
+            }
+            _ => plain(&toml.package_dir(&dir).unwrap_or_else(|| dir.clone())),
+        };
         if !is_package_path(&package) {
             return Err(ConfigError::NoPackage { file, package }.into());
         }
@@ -145,6 +163,61 @@ mod tests {
         };
         assert_eq!(file, root.join("client/comline.toml"));
         assert_eq!(package, root.join("api"));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// A repository at `dir` with `files` committed; its commit.
+    fn repository(dir: &Path, files: &[(&str, &str)]) -> String {
+        for (path, contents) in files {
+            touch(&dir.join(path), contents);
+        }
+        git(dir, &["init", "--quiet"]);
+        git(dir, &["config", "user.email", "test@example.test"]);
+        git(dir, &["config", "user.name", "Test"]);
+        git(dir, &["add", "."]);
+        git(dir, &["commit", "--quiet", "-m", "initial"]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn a_package_in_a_git_repository_is_fetched_into_the_shared_cache() {
+        use comline_core::package::config::dependency::{git_checkout_dir, with_cache_root};
+        let temp = tempfile::tempdir().unwrap();
+        let root = plain(&absolute(temp.path()).unwrap());
+        let api = root.join("api");
+        let commit = repository(
+            &api,
+            &[("config.idp", "congregation api\nspecification_version = 1\n"), ("src/api.ids", "")],
+        );
+        let uri = api.to_string_lossy().replace('\\', "/");
+        touch(
+            &root.join("client/comline.toml"),
+            &format!("package = {{ git = \"{uri}\", commit = \"{commit}\" }}\n"),
+        );
+
+        let cache = root.join("cache");
+        let client = with_cache_root(&cache, || Located::find(&root.join("client"))).unwrap();
+        assert_eq!(client.dir, root.join("client"));
+        assert_eq!(client.package, git_checkout_dir(&cache, &uri, &commit));
+
+        // A commit without a package at its root.
+        let empty = root.join("empty");
+        let commit = repository(&empty, &[("README", "")]);
+        let uri = empty.to_string_lossy().replace('\\', "/");
+        touch(
+            &root.join("other/comline.toml"),
+            &format!("package = {{ git = \"{uri}\", commit = \"{commit}\" }}\n"),
+        );
+        let error = with_cache_root(&cache, || Located::find(&root.join("other")));
+        let ConfigError::GitPackage { why, .. } = config_error(error) else {
+            panic!("not GitPackage");
+        };
+        assert!(why.contains("no config.idp"), "{why}");
     }
 
     #[test]

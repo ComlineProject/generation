@@ -34,6 +34,11 @@ pub enum ConfigError {
     /// its `package` names, or its own when it names none.
     #[error("`{}` configures the package in `{}`, which has no config.idp", .file.display(), .package.display())]
     NoPackage { file: PathBuf, package: PathBuf },
+
+    /// A `comline.toml` whose package is a commit of a git repository that
+    /// couldn't be fetched, or holds no package at its root.
+    #[error("`{}` configures the package in `{uri}` at {commit}: {why}", .file.display())]
+    GitPackage { file: PathBuf, uri: String, commit: String, why: String },
 }
 
 /// A `comline-core` error, with `context` in front: a store core refused is
