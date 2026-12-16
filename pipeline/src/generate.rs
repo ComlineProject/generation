@@ -2002,8 +2002,10 @@ mod tests {
             "enum Extra {\n    A\n}\n",
         )
         .unwrap();
+        // Different content is a different package: core refuses the name
+        // standing for both (core#296) before any crate is compared.
         let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
-        assert!(error.contains("they generate different crates"), "{error}");
+        assert!(error.contains("two different packages are named `shared`"), "{error}");
     }
 
     /// A crate two dependency names reach is called by the first throughout.
@@ -2058,7 +2060,11 @@ mod tests {
         named(&app, "app", "0001", &[("shared", "../shared")], "");
 
         let inlined = plan(&app, &Overrides::default()).unwrap();
-        let schemas: BTreeSet<_> = inlined.files().filter_map(|file| file.schema.clone()).collect();
+        // (`\`-separated on Windows.)
+        let schemas: BTreeSet<_> = inlined
+            .files()
+            .filter_map(|file| file.schema.as_ref().map(|schema| schema.replace('\\', "/")))
+            .collect();
         assert!(schemas.contains("shared/geo"), "{schemas:?}");
         assert!(schemas.contains("base/units"), "{schemas:?}");
 
