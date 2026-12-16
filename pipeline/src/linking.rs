@@ -250,7 +250,11 @@ pub fn plan_links(
         );
         if is_path {
             match own_target(&resolved, &t.language) {
-                Some(target) => {
+                Err(candidates) => {
+                    let dir = plain(&absolute(&resolved.resolved_path)?);
+                    return Err(ambiguous_own_target(&name, &t.language, &package, &dir, &candidates)?);
+                }
+                Ok(Some(target)) => {
                     let root = plain(&absolute(&target.lib_root())?);
                     links.linked.insert(
                         name.clone(),
@@ -270,7 +274,7 @@ pub fn plan_links(
                     });
                     continue;
                 }
-                None => links.warnings.push(format!(
+                Ok(None) => links.warnings.push(format!(
                     "dependency `{name}` has no `{}` target a package can link (`mode = \"lib\"`, \
                      `dependencies = \"link\"`, the latest version only) in its {}, so it gets a crate \
                      of its own under `{DEPS_DIR}/`, whose types won't match another package's copy",
@@ -308,18 +312,69 @@ pub fn plan_links(
 /// where the package's code doesn't look), and the latest version only. A
 /// file in its directory that names another package isn't its own
 /// ([`ComlineToml::load_own`]).
-pub fn own_target(dependency: &ResolvedDependency, language: &str) -> Option<ResolvedTarget> {
+///
+/// More than one such target is an error, with each of them: they're
+/// different packages (a Cargo workspace holds one per name), and the
+/// package's code is generated against one of them, so which is never left
+/// to the order they're written in. That holds in every language, whatever
+/// its types make of two copies.
+pub fn own_target(
+    dependency: &ResolvedDependency,
+    language: &str,
+) -> std::result::Result<Option<ResolvedTarget>, Vec<ResolvedTarget>> {
     let dir = &dependency.resolved_path;
-    let cfg = ComlineToml::load_own(dir).ok()??;
-    let declared = targets::declared(dependency.context.config_frozen.as_deref()?);
+    let Some(cfg) = ComlineToml::load_own(dir).ok().flatten() else {
+        return Ok(None);
+    };
+    let Some(frozen) = dependency.context.config_frozen.as_deref() else {
+        return Ok(None);
+    };
+    let declared = targets::declared(frozen);
     let overrides = Overrides {
         target: Some(language),
         ..Overrides::default()
     };
-    config::resolve(&cfg, &declared, dir, &overrides)
-        .ok()?
+    let Ok(resolved) = config::resolve(&cfg, &declared, dir, &overrides) else {
+        return Ok(None);
+    };
+    let mut linkable: Vec<ResolvedTarget> = resolved
         .into_iter()
-        .find(|t| t.mode == Mode::Lib && t.link_dependencies && t.versions == VersionSpec::Latest)
+        .filter(|t| t.mode == Mode::Lib && t.link_dependencies && t.versions == VersionSpec::Latest)
+        .collect();
+    match linkable.len() {
+        0 => Ok(None),
+        1 => Ok(linkable.pop()),
+        _ => Err(linkable),
+    }
+}
+
+/// Why a dependency with several targets a package can link
+/// ([`own_target`]) isn't linked to any: each one, as its crate's name
+/// (`package` when the target sets no `package_name`) and where it's
+/// generated, from the dependency's directory `dir`.
+fn ambiguous_own_target(
+    name: &str,
+    language: &str,
+    package: &str,
+    dir: &Path,
+    candidates: &[ResolvedTarget],
+) -> Result<miette::Report> {
+    let mut each = Vec::new();
+    for target in candidates {
+        let krate = target.package_name.as_deref().unwrap_or(package);
+        let root = relative(dir, &plain(&absolute(&target.lib_root())?));
+        each.push(format!("`{krate}` (at `{root}`)"));
+    }
+    Ok(miette!(
+        "dependency `{name}` has {} `{language}` targets a package can link in its {}: {}. \
+         Which one the package's code is generated against isn't picked for it: link one with \
+         `[generate.target.dependency.{name}]` (`path` to its crate, `package` its name), or leave \
+         one such target in the dependency's {}",
+        candidates.len(),
+        config::FILE_NAME,
+        each.join(", "),
+        config::FILE_NAME,
+    ))
 }
 
 /// The record of `own`'s crate, when it's current: it was generated, no file

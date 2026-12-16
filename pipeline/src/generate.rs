@@ -1724,6 +1724,39 @@ mod tests {
         );
     }
 
+    /// Two targets of a dependency's that a package could link are two
+    /// packages, and which one the package's code is generated against isn't
+    /// the order they're written in: it's refused, naming both.
+    #[test]
+    fn a_dependency_with_two_targets_a_package_can_link_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        let two = format!(
+            "{LINKED}out = \"generated/one\"\npackage_name = \"shared-one\"\n\n\
+             {LINKED}out = \"generated/two\"\npackage_name = \"shared-two\"\n"
+        );
+        std::fs::write(shared.join(config::FILE_NAME), &two).unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(
+            error.contains("dependency `shared` has 2 `rust` targets a package can link"),
+            "{error}"
+        );
+        assert!(
+            error.contains(
+                "`shared-one` (at `generated/one/rust`), `shared-two` (at `generated/two/rust`)"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("`[generate.target.dependency.shared]`"), "{error}");
+
+        // Only the targets a package can link count: with the other in `code`
+        // mode, the one left is linked (and, not generated yet, refused so).
+        let one = two.replacen("mode = \"lib\"", "mode = \"code\"", 1);
+        std::fs::write(shared.join(config::FILE_NAME), one).unwrap();
+        let error = plan(&app, &Overrides::default()).unwrap_err().to_string();
+        assert!(error.contains("hasn't been generated"), "{error}");
+    }
+
     #[test]
     fn a_copy_an_earlier_run_left_is_removed_when_unedited() {
         let temp = tempfile::tempdir().unwrap();
