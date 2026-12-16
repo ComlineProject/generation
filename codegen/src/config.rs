@@ -143,6 +143,14 @@ pub struct ComlineToml {
     /// with which renderer.
     #[serde(default)]
     pub doc: Doc,
+    /// The package's other configurations, by name: `[variants] async =
+    /// "comline.async.toml"`, each a file configuring this same package,
+    /// relative to this one. This file is the `default` variant. A package
+    /// linking this one is generated against the variant its generation
+    /// chooses (`[generate.variants]`), else `default`. Read in the
+    /// package's own file only.
+    #[serde(default)]
+    pub variants: std::collections::BTreeMap<String, String>,
 }
 
 /// Where the package a `comline.toml` configures is: `package = "../api"`,
@@ -366,6 +374,13 @@ pub struct Generate {
     /// `[[generate.target]]` blocks.
     #[serde(rename = "target")]
     pub targets: Vec<Target>,
+    /// Which variant of each dependency is linked (its own file's
+    /// `[variants]`), by the name config.idp gives it: `[generate.variants]
+    /// shared = "async"`. One per generation, across the dependency graph:
+    /// every package linking `shared` links that variant, and a variant
+    /// that chooses differently for its own dependencies is refused. Unset,
+    /// a dependency's `default`.
+    pub variants: std::collections::BTreeMap<String, String>,
 }
 
 /// `wire = { ... }`, by wire entry name as written.
@@ -797,6 +812,74 @@ impl ComlineToml {
         let own = cfg.package_dir(dir).is_some_and(|package| same_dir(&package, dir));
         Ok(own.then_some(cfg))
     }
+
+    /// The file configuring the package in `dir` as its variant `variant`
+    /// ([`ComlineToml::variants`]), and its settings: its own `comline.toml`
+    /// for `default`, `None` when it has none. A variant its own file
+    /// doesn't declare is an error, as is a variant's file that configures
+    /// another package or declares variants of its own.
+    pub fn load_variant(dir: &Path, variant: &str) -> Result<Option<(PathBuf, Self)>> {
+        let own = Self::load_own(dir)?;
+        if variant == DEFAULT_VARIANT {
+            return Ok(own.map(|cfg| (dir.join(FILE_NAME), cfg)));
+        }
+        let declared = own.as_ref().map(|cfg| &cfg.variants);
+        let Some(file) = declared.and_then(|variants| variants.get(variant)) else {
+            let names = std::iter::once(DEFAULT_VARIANT)
+                .chain(declared.into_iter().flat_map(|v| v.keys().map(String::as_str)))
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>();
+            return Err(miette!(
+                "the package in `{}` has no variant `{variant}`: it has {}",
+                dir.display(),
+                names.join(", ")
+            ));
+        };
+        let path = dir.join(file);
+        let cfg = Self::load_file(&path)
+            .wrap_err_with(|| format!("variant `{variant}` of the package in `{}`", dir.display()))?;
+        let file_dir = path.parent().unwrap_or(dir);
+        if !cfg.package_dir(file_dir).is_some_and(|package| same_dir(&package, dir)) {
+            return Err(miette!(
+                "variant `{variant}`'s `{file}` configures another package than the one in `{}`",
+                dir.display()
+            ));
+        }
+        if !cfg.variants.is_empty() {
+            return Err(miette!(
+                "variant `{variant}`'s `{file}` declares variants of its own: a package's \
+                 variants are declared in its {FILE_NAME}"
+            ));
+        }
+        Ok(Some((path, cfg)))
+    }
+}
+
+/// The variant every package has: its own `comline.toml`
+/// ([`ComlineToml::variants`]).
+pub const DEFAULT_VARIANT: &str = "default";
+
+/// A variant's name, as `[variants]` declares it: lowercase ASCII letters,
+/// digits, `-` and `_`, starting with a letter, and not `default`, which is
+/// the package's own file.
+fn check_variant_name(name: &str) -> std::result::Result<(), String> {
+    if name == DEFAULT_VARIANT {
+        return Err(format!(
+            "`[variants]` declares `{DEFAULT_VARIANT}`, which is the package's own {FILE_NAME}"
+        ));
+    }
+    let starts_with_letter = name.starts_with(|c: char| c.is_ascii_lowercase());
+    let valid = name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if starts_with_letter && valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`[variants]` declares `{name}` - a variant's name is lowercase letters, digits, `-` \
+             and `_`, starting with a letter"
+        ))
+    }
 }
 
 /// Whether `a` and `b` are one directory, however they're written.
@@ -846,6 +929,9 @@ pub struct Overrides<'a> {
     /// package's own. No flag sets it: it names a second copy of a linked
     /// dependency's crate, for an older version of the package (cli#192).
     pub package_name: Option<&'a str>,
+    /// `--variant <dependency>=<variant>`: over `[generate.variants]`, by
+    /// dependency.
+    pub variants: Vec<(&'a str, &'a str)>,
 }
 
 /// A fully-resolved target: every field decided, `out` made absolute.
@@ -1104,6 +1190,9 @@ pub fn resolve(
         .chain(cfg.generate.targets.iter().map(|t| &t.default_envelope));
     if let Some(written) = moved.flatten().next() {
         return Err(moved_default_envelope(written));
+    }
+    for name in cfg.variants.keys() {
+        check_variant_name(name).map_err(|e| miette!("{e}"))?;
     }
 
     if let Some(t) = cfg.generate.targets.iter().find(|t| t.language.is_empty()) {
@@ -1992,7 +2081,7 @@ mod tests {
             ("path = \"../base\"\ngit = \"https://example.com/base\"\nrev = \"abc\"\n", "both `path` and `git`"),
         ] {
             let cfg = parse(&format!(
-                "[[generate.target]]\nlanguage = \"rust\"\n\n[generate.target.dependency.base]\n{body}"
+                "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\n[generate.target.dependency.base]\n{body}"
             ));
             let err = resolve(&cfg, &rust(), Path::new("/x"), &Overrides::default()).unwrap_err();
             assert!(err.to_string().contains(says), "{body}: {err}");
@@ -2311,5 +2400,42 @@ mod tests {
         )
         .unwrap();
         assert!(linked.check_version_count(2).is_ok());
+    }
+
+    /// `[variants]` names each of a package's other files, and the choice
+    /// of one, `[generate.variants]`, parses beside the targets.
+    #[test]
+    fn variants_are_declared_by_name_and_chosen_by_dependency() {
+        let cfg = parse(
+            "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\n\
+             [generate.variants]\nshared = \"async\"\n\n\
+             [variants]\nasync = \"comline.async.toml\"\n",
+        );
+        assert_eq!(cfg.variants["async"], "comline.async.toml");
+        assert_eq!(cfg.generate.variants["shared"], "async");
+        assert!(resolve(&cfg, &[], Path::new("/x"), &Overrides::default()).is_ok());
+
+        let declaring = |name: &str| {
+            let cfg = parse(&format!(
+                "[[generate.target]]\nlanguage = \"rust\"\nlang_version = \"1.85.0\"\n\n[variants]\n\"{name}\" = \"other.toml\"\n"
+            ));
+            resolve(&cfg, &[], Path::new("/x"), &Overrides::default())
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            declaring("default").as_deref(),
+            Some("`[variants]` declares `default`, which is the package's own comline.toml")
+        );
+        for bad in ["Async", "2fast", "a b", ""] {
+            assert_eq!(
+                declaring(bad),
+                Some(format!(
+                    "`[variants]` declares `{bad}` - a variant's name is lowercase letters, digits, \
+                     `-` and `_`, starting with a letter"
+                ))
+            );
+        }
+        assert_eq!(declaring("async-2_x"), None);
     }
 }

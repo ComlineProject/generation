@@ -227,6 +227,14 @@
             }
           ]
         },
+        "variants": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Which variant of each dependency is linked (its own file's\n`[variants]`), by the name config.idp gives it: `[generate.variants]\nshared = \"async\"`. One per generation, across the dependency graph:\nevery package linking `shared` links that variant, and a variant\nthat chooses differently for its own dependencies is refused. Unset,\na dependency's `default`.",
+          "type": "object"
+        },
         "wire": {
           "additionalProperties": {
             "$ref": "#/definitions/WireEntry"
@@ -466,6 +474,14 @@
         }
       ],
       "description": "The package this file configures: its directory, relative to this\nfile. Unset, it's the directory this file is in. A file that names\nanother package belongs to a consumer of it, and keeps its own\nsettings in its own tree (docs#217)."
+    },
+    "variants": {
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {},
+      "description": "The package's other configurations, by name: `[variants] async =\n\"comline.async.toml\"`, each a file configuring this same package,\nrelative to this one. This file is the `default` variant. A package\nlinking this one is generated against the variant its generation\nchooses (`[generate.variants]`), else `default`. Read in the\npackage's own file only.",
+      "type": "object"
     }
   },
   "title": "comline.toml",
