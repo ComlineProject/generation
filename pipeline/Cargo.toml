@@ -14,8 +14,13 @@ comline-codegen = { path = "../codegen", features = ["compiler"] }
 comline-core = { git = "https://github.com/ComlineProject/core", rev = "994b7b0e15b9e3d70061745cc1a4fa98ee3c87c7", features = ["deps"] }
 
 eyre = "0.6.8"
+# Matching a Cargo workspace's `members`, to tell whether a generated crate
+# is one of them.
+glob = "0.3"
 miette = "7"
 thiserror = "2"
+# Reading a Cargo workspace's manifests.
+toml = "0.8"
 # Keeping core's output out while dependencies resolve, when a host asks.
 tracing = "0.1"
 
