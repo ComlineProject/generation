@@ -186,7 +186,9 @@ mod tests {
     #[test]
     fn a_file_a_comline_toml_names_is_shown_without_its_dots() {
         let file = Configuration::at(Path::new("/work/pkg/./../shared.toml"));
-        assert_eq!(file.to_string(), format!("`{}`", Path::new("/work/shared.toml").display()));
+        // As the platform separates it.
+        let shown = plain(Path::new("/work/shared.toml"));
+        assert_eq!(file.to_string(), format!("`{}`", shown.display()));
     }
 
     #[test]
