@@ -58,6 +58,16 @@ impl Configuration {
         }
     }
 
+    /// The file `path`, shown as its absolute path without `.` and `..`, as
+    /// a `comline.toml`'s `config` is joined onto its directory.
+    pub(crate) fn at(path: &Path) -> Self {
+        let path = plain(path);
+        Configuration::File {
+            shown: path.display().to_string(),
+            path,
+        }
+    }
+
     /// Its file, configuring the package in `dir`, and the file's settings:
     /// `None` with the defaults, or for a dependency's own where it has no
     /// `comline.toml`. A named file that configures another package than
@@ -120,10 +130,7 @@ impl Configurations {
             .dependency_configs
             .iter()
             .map(|(dependency, path)| {
-                (
-                    dependency.clone(),
-                    Configuration::file(path, &path.display().to_string()),
-                )
+                (dependency.clone(), Configuration::at(path))
             })
             .collect();
         if !overrides.dependency_configs.is_empty() {
@@ -175,6 +182,14 @@ impl Configurations {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_a_comline_toml_names_is_shown_without_its_dots() {
+        let file = Configuration::at(Path::new("/work/pkg/./../shared.toml"));
+        // As the platform separates it.
+        let shown = plain(Path::new("/work/shared.toml"));
+        assert_eq!(file.to_string(), format!("`{}`", shown.display()));
+    }
 
     #[test]
     fn a_dependency_is_configured_as_named_else_by_its_own_file_when_its_a_path() {

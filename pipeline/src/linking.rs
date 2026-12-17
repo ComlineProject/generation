@@ -413,7 +413,7 @@ fn check_own_links(
             comline_core::package::config::dependency::DependencySource::Path { .. }
         );
         let theirs = match target.dependency_configs.get(&name) {
-            Some(path) => Configuration::file(path, &path.display().to_string()),
+            Some(path) => Configuration::at(path),
             None if is_path => Configuration::Own,
             None => Configuration::Defaults,
         };
