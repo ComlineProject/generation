@@ -1059,40 +1059,41 @@ pub fn markdown(columns: &[Column], evidence: &BTreeMap<(String, Feature), Vec<S
     out
 }
 
-/// The matrix as JSON: `{ "features": [...], "generators": [...] }`, each
-/// generator's `support` keyed by feature id.
-pub fn json(
+/// The claims report: a langsframew claims report
+/// (<https://github.com/Kinflou/langsframew>, docs/reference/DATA.md
+/// "conformance"), one subject per generator with its versions, each claim with the fixtures
+/// that prove it (`evidence`, per (generator, feature)). A supported or
+/// partial claim is at `generates`: its fixtures generate, and their goldens
+/// hold them. The features and the ladder are in [`catalog`].
+pub fn claims(
     columns: &[Column],
     evidence: &BTreeMap<(String, Feature), Vec<String>>,
 ) -> serde_json::Value {
-    let features: Vec<serde_json::Value> = Feature::ALL
-        .iter()
-        .map(|f| serde_json::json!({ "id": f.id(), "title": f.title(), "description": f.description() }))
-        .collect();
-    let generators: Vec<serde_json::Value> = columns
+    let subjects: Vec<serde_json::Value> = columns
         .iter()
         .map(|c| {
-            let support: serde_json::Map<String, serde_json::Value> = Feature::ALL
+            let claims: serde_json::Map<String, serde_json::Value> = Feature::ALL
                 .iter()
                 .map(|&f| {
                     let s = support_for(c.support, f);
                     let proof = evidence.get(&(c.generator.to_string(), f)).cloned().unwrap_or_default();
-                    (
-                        f.id().to_string(),
-                        serde_json::json!({
-                            "state": s.state.id(),
-                            "note": s.note,
-                            "tracking": s.tracking,
-                            "since": s.since.map(|since| serde_json::json!({ "version": since.version, "why": since.why })),
-                            "proven_by": proof,
-                        }),
-                    )
+                    let mut claim = serde_json::json!({ "state": s.state.id(), "proven_by": proof, "failing": [] });
+                    if matches!(s.state, State::Supported | State::Partial) {
+                        claim["level"] = "generates".into();
+                    }
+                    for (key, value) in [("note", s.note), ("tracking", s.tracking)] {
+                        if let Some(value) = value {
+                            claim[key] = value.into();
+                        }
+                    }
+                    (f.id().to_string(), claim)
                 })
                 .collect();
             serde_json::json!({
                 "name": c.generator,
                 // The floor, as before ranges: what a target declaring the
-                // oldest version gets.
+                // oldest version gets. An observatory reads only `name` and
+                // `claims`; the docs show the version.
                 "version": c.versions.floor,
                 "versions": {
                     "floor": c.versions.floor,
@@ -1100,11 +1101,35 @@ pub fn json(
                     "verified_up_to": c.versions.verified_up_to,
                     "forward_compatible": c.versions.forward_compatible,
                 },
-                "support": support,
+                "claims": claims,
             })
         })
         .collect();
-    serde_json::json!({ "features": features, "generators": generators })
+    serde_json::json!({ "format": 1, "subjects": subjects })
+}
+
+/// The catalog generators' claims are made against: a langsframew JSON
+/// catalog of every feature, on the `codegen` ladder, weakest first:
+/// `generates` (every fixture using the feature generates, and matches its
+/// golden), then `compiles` (and the generated code builds). Every feature
+/// requires `generates`.
+pub fn catalog() -> serde_json::Value {
+    let features: Vec<serde_json::Value> = Feature::ALL
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "id": f.id(),
+                "title": f.title(),
+                "description": f.description(),
+                "ladder": "codegen",
+                "requires": "generates",
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "ladder": [{ "id": "codegen", "levels": ["generates", "compiles"] }],
+        "features": features,
+    })
 }
 
 #[cfg(test)]
@@ -1525,11 +1550,11 @@ mod tests {
             table.contains("✅ supported from 1.75.0 (❌ below: `async fn` in traits)"),
             "{table}"
         );
-        let json = json(&columns, &BTreeMap::new());
-        assert_eq!(
-            json["generators"][0]["support"]["connections"]["since"]["version"],
-            "1.75.0"
-        );
-        assert_eq!(json["generators"][0]["versions"]["changes"][0], "1.75.0");
+        let claims = claims(&columns, &BTreeMap::new());
+        let connections = &claims["subjects"][0]["claims"]["connections"];
+        assert_eq!(connections["state"], "supported");
+        assert_eq!(connections["level"], "generates");
+        assert_eq!(claims["subjects"][0]["name"], "rust");
+        assert_eq!(claims["subjects"][0]["versions"]["changes"][0], "1.75.0");
     }
 }

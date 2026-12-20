@@ -46,7 +46,8 @@ Changed goldens belong in the generator's PR that pins the new revision. Here, `
 
 What each generator implements, and the conformance fixtures that prove it, is
 in the generator's own repository, which checks it with the corpus and harness
-here: `FEATURES.md` (also as `features.json`) in
+here: `FEATURES.md` (also as `features.json`, a langsframew claims report
+against this repository's catalog, [`features.json`](features.json)) in
 [`comline-rust`](https://github.com/ComlineProject/comline-rust) and
 [`comline-typescript`](https://github.com/ComlineProject/comline-typescript).
 See [`conformance/README.md`](conformance/README.md).
