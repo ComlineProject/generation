@@ -413,8 +413,8 @@ fn line_diff(want: &str, got: &str) -> String {
 /// - **unsupported**: some fixture uses it, and every fixture using it is
 ///   refused with an error naming the feature.
 ///
-/// It also writes the report - `FEATURES.md` and `features.json` in
-/// `reports` - from what it proved; `CONFORMANCE_BLESS=1` regenerates them,
+/// It also writes the report - `FEATURES.md`, and `features.json` as a
+/// claims report ([`features::claims`]), in `reports` - from what it proved; `CONFORMANCE_BLESS=1` regenerates them,
 /// and a stale one fails here like a stale golden.
 pub fn support_is_proven(g: &Generator, reports: &Path) {
     let corpus = corpus();
@@ -616,7 +616,7 @@ pub fn support_is_proven(g: &Generator, reports: &Path) {
         ),
         (
             reports.join("features.json"),
-            serde_json::to_string_pretty(&features::json(&columns, &evidence)).unwrap() + "\n",
+            serde_json::to_string_pretty(&features::claims(&columns, &evidence)).unwrap() + "\n",
         ),
     ];
     for (path, contents) in &files {
