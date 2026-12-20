@@ -1061,7 +1061,7 @@ pub fn markdown(columns: &[Column], evidence: &BTreeMap<(String, Feature), Vec<S
 
 /// The claims report: a langsframew claims report
 /// (<https://github.com/Kinflou/langsframew>, docs/reference/DATA.md
-/// "conformance"), one subject per generator, each claim with the fixtures
+/// "conformance"), one subject per generator with its versions, each claim with the fixtures
 /// that prove it (`evidence`, per (generator, feature)). A supported or
 /// partial claim is at `generates`: its fixtures generate, and their goldens
 /// hold them. The features and the ladder are in [`catalog`].
@@ -1089,7 +1089,20 @@ pub fn claims(
                     (f.id().to_string(), claim)
                 })
                 .collect();
-            serde_json::json!({ "name": c.generator, "claims": claims })
+            serde_json::json!({
+                "name": c.generator,
+                // The floor, as before ranges: what a target declaring the
+                // oldest version gets. An observatory reads only `name` and
+                // `claims`; the docs show the version.
+                "version": c.versions.floor,
+                "versions": {
+                    "floor": c.versions.floor,
+                    "changes": c.versions.changes,
+                    "verified_up_to": c.versions.verified_up_to,
+                    "forward_compatible": c.versions.forward_compatible,
+                },
+                "claims": claims,
+            })
         })
         .collect();
     serde_json::json!({ "format": 1, "subjects": subjects })
@@ -1542,5 +1555,6 @@ mod tests {
         assert_eq!(connections["state"], "supported");
         assert_eq!(connections["level"], "generates");
         assert_eq!(claims["subjects"][0]["name"], "rust");
+        assert_eq!(claims["subjects"][0]["versions"]["changes"][0], "1.75.0");
     }
 }
