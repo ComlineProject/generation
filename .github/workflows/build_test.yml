@@ -50,3 +50,17 @@ jobs:
       - run: cargo build --verbose -p comline-doc-markdown --bin comline-doc-markdown --target wasm32-wasip1
       # The HTML renderer, the same way.
       - run: cargo build --verbose -p comline-doc-html --bin comline-doc-html --target wasm32-wasip1
+
+  # conformance/spec/ is specification's codegen.json at spec/REV, unchanged;
+  # `tests/catalog.rs` holds `Feature::ALL` to it.
+  spec:
+    name: vendored codegen catalog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container: ghcr.io/comlineproject/ci-tools@sha256:bf98b8798137193a49d1e1952a5b5f87e3d59a31729028c001bcd7883a22f71b
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: conformance/vendor-codegen.sh --check

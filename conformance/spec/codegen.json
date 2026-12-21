@@ -1,0 +1,234 @@
+{
+    "$schema": "specs/gen/features.schema.json",
+    "project": "comline",
+    "ladder": [
+        {
+            "id": "codegen",
+            "levels": [
+                "generates",
+                "compiles"
+            ]
+        }
+    ],
+    "features": [
+        {
+            "id": "structs",
+            "title": "structs",
+            "description": "`struct` declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "enums",
+            "title": "enums",
+            "description": "`enum` declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "optional-fields",
+            "title": "optional fields",
+            "description": "fields marked `optional`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "arrays",
+            "title": "arrays",
+            "description": "variable-length arrays, `T[]`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "fixed-arrays",
+            "title": "fixed-length arrays",
+            "description": "fixed-length arrays, `T[N]`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "large-fixed-arrays-nested",
+            "title": "fixed arrays over 32 elements, nested",
+            "description": "a `T[N]` with N over 32 anywhere but a field's own, non-optional type: inside another array, optional, an alias, an argument or a return",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "unions",
+            "title": "unions",
+            "description": "`union(A B ...)` types",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "type-aliases",
+            "title": "type aliases",
+            "description": "`type Name = ...` declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "constants",
+            "title": "constants",
+            "description": "`const` declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "protocols",
+            "title": "protocols",
+            "description": "`protocol` declarations and their functions",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "errors",
+            "title": "errors",
+            "description": "`error` declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "throws",
+            "title": "functions that throw",
+            "description": "functions declared with `! Error`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "validators",
+            "title": "validators",
+            "description": "`@validators` on fields and type aliases, checked in generated code",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "imports",
+            "title": "imports between schemas",
+            "description": "`use` of another schema's declarations",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "nested-namespaces",
+            "title": "nested namespaces",
+            "description": "schemas in subdirectories (`chat::admin`)",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "lib-mode",
+            "title": "`lib` mode",
+            "description": "`--mode lib`: a buildable package, not bare source files",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "external-std",
+            "title": "`external_std`",
+            "description": "`[generate] external_std`: `std` referenced as its own package",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "linked-dependencies",
+            "title": "linked dependencies",
+            "description": "`[generate] dependencies = \"link\"`: each dependency referenced as its own package, not inlined",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "validate-on-decode",
+            "title": "`validate_on_decode`",
+            "description": "`[generate] validate_on_decode`: decoding runs the checks",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "envelope-jsonrpc",
+            "title": "JSON-RPC envelope",
+            "description": "`@envelope = \"jsonrpc\"` (or as the package default)",
+            "ladder": "codegen",
+            "requires": "generates",
+            "replaces": [
+                "framing-jsonrpc"
+            ]
+        },
+        {
+            "id": "handshake-none",
+            "title": "no handshake",
+            "description": "`@handshake = \"none\"` (or as the package default)",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "envelope-call3",
+            "title": "`comline.call@3` envelope",
+            "description": "`@envelope = \"comline.call@3\"` (or as the package default): calls addressed by wire numbers",
+            "ladder": "codegen",
+            "requires": "generates",
+            "replaces": [
+                "framing-datagram3"
+            ]
+        },
+        {
+            "id": "handshake-2",
+            "title": "`comline.handshake@2` handshake",
+            "description": "`@handshake = \"comline.handshake@2\"` (or as the package default): compatibility checked by each version's facts, calls the peer lacks failing locally",
+            "ladder": "codegen",
+            "requires": "generates",
+            "replaces": [
+                "handshake-comline2"
+            ]
+        },
+        {
+            "id": "connections",
+            "title": "connections",
+            "description": "protocols on a connection, with calls in both directions: `comline.call@3` (the default) or `comline.call@2`, or `@provider = Client` / `Multiple`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "async",
+            "title": "`async`",
+            "description": "`[generate] async`: connection protocols get async handlers and senders",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "format-packed",
+            "title": "the `comline.packed@1` format",
+            "description": "`wire.format = \"comline.packed@1\"`, the default: fixed-width fields, no tags",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "format-json",
+            "title": "the `json@1` format",
+            "description": "`wire.format = \"json@1\"`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "format-msgpack",
+            "title": "the `msgpack@1` format",
+            "description": "`wire.format = \"msgpack@1\"`",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "bounds",
+            "title": "bounds",
+            "description": "a maximum or exact length on a string or list (`char[max 64]`, `char[8]`, `T[max N]`), or a depth limit (`@max_depth`): checked while decoding and encoding",
+            "ladder": "codegen",
+            "requires": "generates"
+        },
+        {
+            "id": "chars",
+            "title": "single characters",
+            "description": "`char`: one Unicode scalar value",
+            "ladder": "codegen",
+            "requires": "generates"
+        }
+    ]
+}

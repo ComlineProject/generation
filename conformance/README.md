@@ -75,8 +75,16 @@ fixture. The result is written to the generator's own `FEATURES.md` and
 `CONFORMANCE_BLESS=1` run as its goldens. `features.json` is a
 [langsframew](https://github.com/Kinflou/langsframew) claims report: a
 supported or partial claim is at level `generates`, on the `codegen` ladder
-(`generates`, then `compiles`) of the catalog this repository's own
-[`features.json`](../features.json) holds, every feature requiring
-`generates`. `tests/catalog.rs` keeps that catalog current.
+(`generates`, then `compiles`) of specification's
+[`codegen.json`](https://github.com/ComlineProject/specification/blob/main/codegen.json),
+every feature requiring `generates`.
+
+The spec owns that catalog: [`spec/`](spec) vendors it at a pinned commit
+(`vendor-codegen.sh <rev>`, `--check` in CI), and `tests/catalog.rs` fails
+until `Feature::ALL` lists its features, in order, with its titles and
+descriptions. A new feature lands in specification first. Until the
+observatory reads specification's catalog, this repository's own
+[`features.json`](../features.json) holds the same features, kept current by
+the same test.
 
 See `ComlineProject/docs` → Design → *The `core` ↔ target contract*.
