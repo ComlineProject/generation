@@ -82,9 +82,6 @@ every feature requiring `generates`.
 The spec owns that catalog: [`spec/`](spec) vendors it at a pinned commit
 (`vendor-codegen.sh <rev>`, `--check` in CI), and `tests/catalog.rs` fails
 until `Feature::ALL` lists its features, in order, with its titles and
-descriptions. A new feature lands in specification first. Until the
-observatory reads specification's catalog, this repository's own
-[`features.json`](../features.json) holds the same features, kept current by
-the same test.
+descriptions. A new feature lands in specification first.
 
 See `ComlineProject/docs` → Design → *The `core` ↔ target contract*.

@@ -1108,30 +1108,6 @@ pub fn claims(
     serde_json::json!({ "format": 1, "subjects": subjects })
 }
 
-/// The catalog generators' claims are made against: a langsframew JSON
-/// catalog of every feature, on the `codegen` ladder, weakest first:
-/// `generates` (every fixture using the feature generates, and matches its
-/// golden), then `compiles` (and the generated code builds). Every feature
-/// requires `generates`.
-pub fn catalog() -> serde_json::Value {
-    let features: Vec<serde_json::Value> = Feature::ALL
-        .iter()
-        .map(|f| {
-            serde_json::json!({
-                "id": f.id(),
-                "title": f.title(),
-                "description": f.description(),
-                "ladder": "codegen",
-                "requires": "generates",
-            })
-        })
-        .collect();
-    serde_json::json!({
-        "ladder": [{ "id": "codegen", "levels": ["generates", "compiles"] }],
-        "features": features,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
