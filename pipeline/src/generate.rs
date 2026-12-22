@@ -248,6 +248,9 @@ pub fn generate_package(
     let mut plan = Plan::default();
     generate_into(located, overrides, registry, host, None, None, &mut plan)?;
     check_links(&plan)?;
+    for warning in crate::workspace::outside_members(&plan) {
+        host.event(Event::Warning(warning));
+    }
     Ok(plan)
 }
 
