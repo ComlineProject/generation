@@ -175,6 +175,10 @@ pub struct PlannedLink {
     /// The fingerprint the crate's record has, for a crate that isn't in
     /// the plan: a dependency's own, generated before.
     pub on_disk: Option<Fingerprint>,
+    /// The dependency's directory.
+    pub dir: PathBuf,
+    /// How the run configures the dependency.
+    pub config: Configuration,
 }
 
 impl PlannedTarget {
@@ -262,6 +266,8 @@ fn check_links(plan: &Plan) -> Result<()> {
             root,
             expects,
             on_disk,
+            dir,
+            config,
         } in &target.links
         {
             let Some(expects) = expects else {
@@ -270,25 +276,23 @@ fn check_links(plan: &Plan) -> Result<()> {
             let planned = plan.targets.iter().find(|t| t.root.as_ref() == Some(root));
             let (theirs, generated) = match (planned, on_disk) {
                 (Some(linked), _) => match linked.fingerprint() {
-                    Some(theirs) => (theirs, "would be generated"),
+                    Some(theirs) => (theirs, "would be"),
                     None => continue,
                 },
-                (None, Some(theirs)) => (theirs, "was generated"),
+                (None, Some(theirs)) => (theirs, "were"),
                 (None, None) => continue,
             };
             let differences = expects.differences(theirs);
             if !differences.is_empty() {
-                let dependency_dir = planned.map_or(root, |linked| &linked.config);
                 return Err(miette!(
                     "the `{}` target at `{}` and the crate of its dependency `{name}` at `{}` {generated} \
-                     differently: {}. Linked crates share types, so these must be the same in both - \
-                     set them alike in `{}`'s {}",
+                     generated differently: {}. Linked crates share types, so these must be the same \
+                     in both - {}",
                     target.language,
                     target.package.display(),
                     root.display(),
                     differences.join("; "),
-                    dependency_dir.display(),
-                    config::FILE_NAME,
+                    config.how_to_set(name, dir),
                 ));
             }
         }
@@ -674,12 +678,11 @@ fn generate_into(
                     if let Some(generator) = &own.target.generator {
                         return Err(miette!(
                             "dependency `{}`'s crate at `{}` {why}, and its target names the generator \
-                             `{}`, which isn't run from a dependency (cli#191): run `comline generation` \
-                             in `{}`",
+                             `{}`, which isn't run from a dependency (cli#191): {}",
                             own.name,
                             own.root.display(),
                             generator.display(),
-                            own.dir.display(),
+                            own.config.how_to_generate(&own.dir)?,
                         ));
                     }
                     host.event(Event::Note(format!(
@@ -692,11 +695,10 @@ fn generate_into(
                 }
                 Err(why) => {
                     return Err(miette!(
-                        "dependency `{}`'s crate at `{}` {why}: run `comline generation` in `{}`, \
-                         or pass `--generate-deps`",
+                        "dependency `{}`'s crate at `{}` {why}: {}, or pass `--generate-deps`",
                         own.name,
                         own.root.display(),
-                        own.dir.display(),
+                        own.config.how_to_generate(&own.dir)?,
                     ))
                 }
             }
@@ -711,6 +713,18 @@ fn generate_into(
             )));
         }
 
+        // A crate that's generated or checked has its dependency in `dirs`.
+        let link = |name: String, root: PathBuf, on_disk: Option<Fingerprint>| {
+            let (dir, config) = dirs[&name].clone();
+            PlannedLink {
+                name,
+                root,
+                expects: None,
+                on_disk,
+                dir,
+                config,
+            }
+        };
         let mut planned = PlannedTarget {
             package: package_dir.to_path_buf(),
             config: config_dir.to_path_buf(),
@@ -725,18 +739,12 @@ fn generate_into(
             links: match &linking_here {
                 Some(linking) => to_generate
                     .iter()
-                    .map(|krate| PlannedLink {
-                        name: krate.name.clone(),
-                        root: linking.dir.join(&krate.package),
-                        expects: None,
-                        on_disk: None,
-                    })
-                    .chain(own_links.into_iter().map(|(own, on_disk)| PlannedLink {
-                        name: own.name,
-                        root: own.root,
-                        expects: None,
-                        on_disk,
-                    }))
+                    .map(|krate| link(krate.name.clone(), linking.dir.join(&krate.package), None))
+                    .chain(
+                        own_links
+                            .into_iter()
+                            .map(|(own, on_disk)| link(own.name, own.root, on_disk)),
+                    )
                     .collect(),
                 None => vec![],
             },
@@ -747,12 +755,7 @@ fn generate_into(
         for (gv, (version_linked, copies)) in versions.iter().zip(links_of_versions) {
             for (name, root) in &copies {
                 if !planned.links.iter().any(|l| l.root == *root) {
-                    planned.links.push(PlannedLink {
-                        name: name.clone(),
-                        root: root.clone(),
-                        expects: None,
-                        on_disk: None,
-                    });
+                    planned.links.push(link(name.clone(), root.clone(), None));
                 }
             }
             // Whether this version links `link`: its copy, or the working
@@ -1575,6 +1578,8 @@ mod tests {
                         BTreeMap::from([("external_std".to_string(), "true".to_string())]),
                     )),
                     on_disk: None,
+                    dir: PathBuf::from("/shared"),
+                    config: Configuration::Own,
                 })
                 .collect(),
         }
@@ -1604,6 +1609,112 @@ mod tests {
             error.contains("`external_std`: `true` and `false`"),
             "{error}"
         );
+    }
+
+    /// The file to change is the one that configures the dependency, whether
+    /// its crate is there already or generated in the run.
+    #[test]
+    fn a_crate_generated_differently_is_refused_naming_the_file_that_configures_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        let async_file = shared_async(&shared);
+        // What `app` and `shared` differ in.
+        let app_file = |naming: &str| {
+            std::fs::write(
+                app.join(config::FILE_NAME),
+                format!("{LINKED}async = true\n{naming}"),
+            )
+            .unwrap();
+        };
+        let refused = |generate_dependencies: bool| {
+            let overrides = Overrides {
+                generate_dependencies,
+                ..Overrides::default()
+            };
+            chain(plan(&app, &overrides).unwrap_err())
+        };
+        let own_file = plain(&absolute(&shared.join(config::FILE_NAME)).unwrap());
+        let set_in = |file: &Path| format!("set them alike in `{}`", file.display());
+
+        app_file("");
+        let error = refused(true);
+        assert!(error.contains("would be generated differently"), "{error}");
+        assert!(error.ends_with(&set_in(&own_file)), "{error}");
+
+        write(&plan(&shared, &Overrides::default()).unwrap());
+        let error = refused(false);
+        assert!(error.contains("were generated differently"), "{error}");
+        assert!(error.ends_with(&set_in(&own_file)), "{error}");
+
+        app_file("\n[generate.target.dependency.shared]\nconfig = \"../shared/comline.async.toml\"\n");
+        let named_file = plain(&absolute(&async_file).unwrap());
+        let error = refused(true);
+        assert!(error.contains("would be generated differently"), "{error}");
+        assert!(error.ends_with(&set_in(&named_file)), "{error}");
+
+        write(
+            &generate_package(
+                Located::file(&async_file).unwrap(),
+                &Overrides::default(),
+                &registry(per_schema),
+                &mut Recorder::default(),
+            )
+            .unwrap(),
+        );
+        let error = refused(false);
+        assert!(error.contains("were generated differently"), "{error}");
+        assert!(error.ends_with(&set_in(&named_file)), "{error}");
+    }
+
+    /// The command an error gives generates the crate it's about: with the
+    /// file that configures it, which says its package unless it's beside it.
+    #[test]
+    fn a_crate_that_isnt_generated_is_refused_with_the_command_that_generates_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = app_and_shared(temp.path());
+        let refused = |naming: &str| {
+            std::fs::write(app.join(config::FILE_NAME), format!("{LINKED}\n{naming}")).unwrap();
+            chain(plan(&app, &Overrides::default()).unwrap_err())
+        };
+        let shown = |path: &Path| plain(&absolute(path).unwrap()).display().to_string();
+
+        let error = refused("");
+        let run = format!("run `comline generation` in `{}`, or pass", shown(&shared));
+        assert!(error.contains(&run), "{error}");
+
+        let run = |file: &Path| format!("run `comline generation --config {}`, or pass", shown(file));
+        let async_file = shared_async(&shared);
+        let error = refused(
+            "[generate.target.dependency.shared]\nconfig = \"../shared/comline.async.toml\"\n",
+        );
+        assert!(error.contains(&run(&async_file)), "{error}");
+        assert!(!error.contains("at the top of"), "{error}");
+
+        // Away from the package, saying which it is or not.
+        let away = temp.path().join("elsewhere/comline.shared.toml");
+        std::fs::create_dir_all(away.parent().unwrap()).unwrap();
+        let naming_away =
+            "[generate.target.dependency.shared]\nconfig = \"../elsewhere/comline.shared.toml\"\n";
+        std::fs::write(&away, LINKED).unwrap();
+        let error = refused(naming_away);
+        let add = format!("add `package = \"../shared\"` at the top of `{}` and ", shown(&away));
+        assert!(error.contains(&(add + &run(&away))), "{error}");
+
+        // As the error says, and the command then finds the package.
+        std::fs::write(&away, format!("package = \"../shared\"\n{LINKED}")).unwrap();
+        let error = refused(naming_away);
+        assert!(error.contains(&run(&away)), "{error}");
+        assert!(!error.contains("at the top of"), "{error}");
+        write(
+            &generate_package(
+                Located::file(&away).unwrap(),
+                &Overrides::default(),
+                &registry(per_schema),
+                &mut Recorder::default(),
+            )
+            .unwrap(),
+        );
+        plan(&app, &Overrides::default()).unwrap();
     }
 
     /// Every file of `plan` written, and its removals made, as the CLI does.

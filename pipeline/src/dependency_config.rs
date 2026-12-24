@@ -25,7 +25,7 @@ use comline_core::package::config::is_package_path;
 use comline_core::package::deps::git_checkout;
 use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
-use crate::linking::plain;
+use crate::linking::{plain, relative};
 
 /// How a dependency is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +113,46 @@ impl Configuration {
             .load(dir)?
             .map(|(path, _)| path.canonicalize().unwrap_or(path)))
     }
+
+    /// How to change a setting of the dependency `name`, in `dir`, worded to
+    /// follow "these must be the same in both": the file it's in, or with the
+    /// defaults, how to name one.
+    pub(crate) fn how_to_set(&self, name: &str, dir: &Path) -> String {
+        let file = match self {
+            Configuration::Own => dir.join(FILE_NAME),
+            Configuration::File { path, .. } => path.clone(),
+            Configuration::Defaults => {
+                return format!(
+                    "`{name}` has the defaults, so name a file that configures it with \
+                     `[generate.target.dependency.{name}] config = \"<file.toml>\"`"
+                )
+            }
+        };
+        format!("set them alike in `{}`", file.display())
+    }
+
+    /// The command that generates the crate of the package in `dir`, so
+    /// configured, worded to follow "or" and ":". A named file that doesn't
+    /// say which package it configures, and isn't beside it, has to say so
+    /// first: a run from that file wouldn't find the package.
+    pub(crate) fn how_to_generate(&self, dir: &Path) -> Result<String> {
+        let Configuration::File { path, .. } = self else {
+            return Ok(format!("run `comline generation` in `{}`", dir.display()));
+        };
+        let run = format!("run `comline generation --config {}`", path.display());
+        let file_dir = path.parent().unwrap_or(dir);
+        let finds_it = config::same_dir(file_dir, dir)
+            || self.load(dir)?.is_some_and(|(_, cfg)| cfg.package.is_some());
+
+        Ok(match finds_it {
+            true => run,
+            false => format!(
+                "add `package = \"{}\"` at the top of `{}` and {run}",
+                relative(file_dir, dir),
+                path.display()
+            ),
+        })
+    }
 }
 
 /// The file a run names for each dependency it configures so, by the name
@@ -189,6 +229,29 @@ mod tests {
         // As the platform separates it.
         let shown = plain(Path::new("/work/shared.toml"));
         assert_eq!(file.to_string(), format!("`{}`", shown.display()));
+    }
+
+    #[test]
+    fn a_setting_is_changed_in_the_file_that_configures_the_dependency() {
+        let dir = Path::new("/work/shared");
+        let named = Path::new("/work/shared/comline.async.toml");
+        assert_eq!(
+            Configuration::Own.how_to_set("shared", dir),
+            format!("set them alike in `{}`", dir.join(FILE_NAME).display())
+        );
+        // Its path, however it was written.
+        assert_eq!(
+            Configuration::file(named, "../shared/comline.async.toml").how_to_set("shared", dir),
+            format!("set them alike in `{}`", plain(named).display())
+        );
+        // No file to name, and a fetched dependency's directory isn't one to
+        // write in.
+        let defaults = Configuration::Defaults.how_to_set("shared", dir);
+        assert!(
+            defaults.contains("`[generate.target.dependency.shared] config = "),
+            "{defaults}"
+        );
+        assert!(!defaults.contains("/work"), "{defaults}");
     }
 
     #[test]
