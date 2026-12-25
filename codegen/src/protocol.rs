@@ -28,7 +28,9 @@
 //! with; a generator refuses either one it doesn't accept, and says so in a
 //! [`Response::Error`] naming both sides. Both start their header fields
 //! first, and [`handle`] reads them before the body, so a mismatch is
-//! reported even when the body has a shape this side doesn't know.
+//! reported even when the body has a shape this side doesn't know. `Describe`
+//! carries no IR, so it's answered whatever its IR format: that's how a host
+//! learns which one a generator reads.
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -68,6 +70,7 @@ pub struct Request {
     /// The protocol version the sender speaks: [`PROTOCOL_VERSION`].
     pub protocol: u32,
     /// The IR format of every [`FrozenUnit`] in the body: [`IR_FORMAT`].
+    /// [`RequestBody::Describe`] has none, and is answered whatever this is.
     pub ir_format: u32,
     pub body: RequestBody,
 }
@@ -541,6 +544,10 @@ pub struct LanguageInfo {
     pub id: String,
     /// The source file extension: `rs`, `ts`.
     pub ext: String,
+    /// The generator's own version, not the language's; empty when the
+    /// program doesn't say.
+    #[serde(default)]
+    pub version: String,
     pub versions: VersionsInfo,
     /// Its support, one entry per feature it states.
     pub support: Vec<SupportInfo>,
@@ -615,6 +622,7 @@ impl From<&Generator> for LanguageInfo {
         LanguageInfo {
             id: g.language.to_string(),
             ext: g.ext.to_string(),
+            version: g.version.to_string(),
             versions: g.versions.into(),
             support: SupportInfo::table(g.support),
             docs: g
@@ -689,6 +697,17 @@ struct Header {
     ir_format: u32,
 }
 
+/// A request that decodes only if it's a [`RequestBody::Describe`].
+#[derive(Deserialize)]
+struct DescribeRequest {
+    body: DescribeBody,
+}
+
+#[derive(Deserialize)]
+enum DescribeBody {
+    Describe,
+}
+
 /// What [`Registry`] answers to [`RequestBody::Describe`].
 pub fn describe(registry: &Registry) -> Description {
     Description {
@@ -718,6 +737,9 @@ pub fn respond(registry: &Registry, request: &[u8]) -> Response {
         ));
     }
     if header.ir_format != IR_FORMAT {
+        if let Ok(DescribeRequest { body: DescribeBody::Describe }) = decode(request) {
+            return Response::Describe(describe(registry));
+        }
         return error(format!(
             "the request carries IR format {}, and this generator reads IR format {IR_FORMAT}",
             header.ir_format
@@ -1044,6 +1066,7 @@ mod tests {
             registry.register(Generator {
                 language: "rust",
                 ext: "rs",
+                version: "0.1.0",
                 generate: |_| Ok(vec![]),
                 support: &[],
                 docs: &[],
@@ -1257,6 +1280,7 @@ mod tests {
         registry.register(Generator {
             language: "toy",
             ext: "toy",
+            version: "0.3.0",
             generate: toy,
             support: TOY_SUPPORT,
             docs: TOY_DOCS,
@@ -1353,7 +1377,7 @@ mod tests {
     }
 
     #[test]
-    fn an_older_language_has_no_docs() {
+    fn an_older_language_has_no_docs_and_no_version() {
         #[derive(Serialize)]
         struct OldLanguage {
             id: String,
@@ -1386,6 +1410,7 @@ mod tests {
         .unwrap();
         let language = &decode::<Description>(&bytes).unwrap().languages[0];
         assert!(language.docs.is_empty());
+        assert_eq!(language.version, "");
         assert_eq!(language.doc(docs::Topic::Connections), None);
     }
 
@@ -1519,6 +1544,17 @@ mod tests {
     }
 
     #[test]
+    fn describe_is_answered_whatever_the_ir_format() {
+        for ir_format in [0, IR_FORMAT + 1] {
+            let request = Request {
+                ir_format,
+                ..Request::describe()
+            };
+            assert_eq!(answer(&request), Response::Describe(describe(&registry())));
+        }
+    }
+
+    #[test]
     fn a_mismatch_is_reported_before_an_unknown_body() {
         #[derive(Serialize)]
         struct Future {
@@ -1556,6 +1592,7 @@ mod tests {
         assert_eq!(d.ir_formats, vec![IR_FORMAT]);
         assert_eq!(d.languages.len(), 1);
         assert_eq!(d.languages[0].id, "toy");
+        assert_eq!(d.languages[0].version, "0.3.0");
         assert_eq!(d.languages[0].versions.floor, "2.0");
         assert_eq!(d.languages[0].support[0].feature, "structs");
         assert_eq!(d.languages[0].support[0].state, "supported");
