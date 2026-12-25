@@ -1,0 +1,611 @@
+//! The store of installed components: generators and documentation renderers,
+//! each a `.wasm` with a name, a version and a hash.
+//!
+//! One store per machine, which every tool reads. The CLI installs into it and
+//! runs what's there; the language server only reads the descriptions, so it
+//! never runs a generator. This crate finds, checks and lists components. It
+//! doesn't download one, and doesn't run one: whoever installs a component asks
+//! it to describe itself first, and hands the answer over ([`New`]).
+//!
+//! ```text
+//! <root>/<blake3 of the .wasm>/component.json   the manifest
+//!                              component.wasm   the component
+//!                              symbols.wasm     its debug symbols, if installed
+//! ```
+//!
+//! A component's directory appears whole or not at all, and what's read from it
+//! is checked against its hash every time.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use comline_codegen::protocol::{check_description, Description};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+mod digest;
+mod name;
+mod wasm;
+
+pub use digest::Digest;
+pub use name::Name;
+
+/// The environment variable that moves the store (see [`default_root`]).
+pub const COMPONENTS_ENV: &str = "COMLINE_COMPONENTS";
+
+/// The manifest's format. A manifest with a higher one was written by a newer
+/// tool, and isn't read.
+pub const MANIFEST_FORMAT: u32 = 1;
+
+const MANIFEST: &str = "component.json";
+const COMPONENT: &str = "component.wasm";
+const SYMBOLS: &str = "symbols.wasm";
+
+/// Where the store is: `COMLINE_COMPONENTS` when it's set, else
+/// `comline/components` in the platform's data directory: `$XDG_DATA_HOME` (or
+/// `~/.local/share`) on Linux and other Unixes, `~/Library/Application Support`
+/// on macOS, `%LOCALAPPDATA%` on Windows. Not the cache directory: an installed
+/// component can't always be fetched again, so cleaning the cache keeps it.
+///
+/// `None` when none of those is known (no home directory, or a wasm build).
+pub fn default_root() -> Option<PathBuf> {
+    root_from(|name| std::env::var_os(name))
+}
+
+fn root_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let var = |name| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(root) = var(COMPONENTS_ENV) {
+        return Some(root);
+    }
+    let base = if cfg!(windows) {
+        var("LOCALAPPDATA")
+    } else if cfg!(target_os = "macos") {
+        var("HOME").map(|home| home.join("Library/Application Support"))
+    } else {
+        // The XDG spec ignores a relative `XDG_DATA_HOME`.
+        var("XDG_DATA_HOME")
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| var("HOME").map(|home| home.join(".local/share")))
+    };
+    base.map(|base| base.join("comline/components"))
+}
+
+/// What a component does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Generates code for one or more languages.
+    Generator,
+    /// Renders documentation.
+    Renderer,
+}
+
+/// What the store keeps about a component, as `component.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    /// [`MANIFEST_FORMAT`].
+    pub manifest: u32,
+    pub kind: Kind,
+    pub name: Name,
+    /// The component's own version, not a language's.
+    pub version: Version,
+    /// The `.wasm`'s hash.
+    pub hash: Digest,
+    /// The hash of its debug symbols, when they're known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbols: Option<Digest>,
+    /// The hash of its source archive, when it's known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Digest>,
+    /// What it answered to `Describe` when it was installed.
+    pub description: Description,
+}
+
+/// A component to install.
+pub struct New<'a> {
+    pub name: Name,
+    pub wasm: &'a [u8],
+    /// What it answers to `Describe`. The caller asks it, in its sandbox.
+    pub description: Description,
+    /// The hashes its release states, if it states them.
+    pub symbols: Option<Digest>,
+    pub source: Option<Digest>,
+}
+
+/// An installed component.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    pub manifest: Manifest,
+    /// Whether it's in a [shared](Store::with_shared) directory, which this
+    /// store never changes.
+    pub shared: bool,
+    dir: PathBuf,
+}
+
+/// What [`Store::list`] found.
+#[derive(Debug, Default)]
+pub struct Listing {
+    /// By name, the newest version of each first.
+    pub components: Vec<Installed>,
+    /// Entries that couldn't be read. The others are still usable.
+    pub problems: Vec<Error>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("couldn't {what} `{}`: {source}", path.display())]
+    Io {
+        what: &'static str,
+        path: PathBuf,
+        source: io::Error,
+    },
+    #[error("`{}` isn't a component's manifest: {why}", path.display())]
+    Manifest { path: PathBuf, why: String },
+    #[error(
+        "`{}` has manifest format {found}, and this tool reads up to {MANIFEST_FORMAT}: a newer \
+         comline installed it",
+        path.display()
+    )]
+    NewerManifest { path: PathBuf, found: u32 },
+    #[error("`{}` has changed since it was installed: its hash is {found}, not {expected}", path.display())]
+    Changed {
+        path: PathBuf,
+        expected: Digest,
+        found: Digest,
+    },
+    #[error("`{name}` {why}")]
+    Description { name: Name, why: String },
+    #[error("`{name}` {version} is already installed as another file ({installed})")]
+    VersionTaken {
+        name: Name,
+        version: Version,
+        installed: Digest,
+    },
+    #[error("this component is already installed as `{installed}`, not `{new}`")]
+    OtherName { installed: Name, new: Name },
+    #[error("the symbols don't belong to `{name}` {version}: {why}")]
+    Symbols {
+        name: Name,
+        version: Version,
+        why: String,
+    },
+    #[error("`{name}` {version} is in a shared directory, which can't be changed from here")]
+    Shared { name: Name, version: Version },
+    #[error("several components generate `{language}`: {}", listed(names))]
+    Ambiguous { language: String, names: Vec<Name> },
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn listed(names: &[Name]) -> String {
+    let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    names.join(", ")
+}
+
+/// The components on this machine: one directory that's installed into, and any
+/// number of shared ones that are only read.
+#[derive(Debug, Clone)]
+pub struct Store {
+    root: PathBuf,
+    shared: Vec<PathBuf>,
+}
+
+impl Store {
+    pub fn at(root: impl Into<PathBuf>) -> Self {
+        Store {
+            root: root.into(),
+            shared: Vec::new(),
+        }
+    }
+
+    /// Also reads the components in `dir`, laid out like the store's own, after
+    /// it: what an organisation provides on every machine, say.
+    pub fn with_shared(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.shared.push(dir.into());
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Every installed component. It reads manifests only: a `.wasm` is checked
+    /// when it's [read](Installed::wasm).
+    pub fn list(&self) -> Listing {
+        let mut listing = Listing::default();
+        let own = std::iter::once((&self.root, false));
+        for (root, shared) in own.chain(self.shared.iter().map(|dir| (dir, true))) {
+            let entries = match entries(root) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    listing.problems.push(e);
+                    continue;
+                }
+            };
+            for dir in entries {
+                match load(&dir, shared) {
+                    Ok(found) => {
+                        let hash = &found.manifest.hash;
+                        if !listing.components.iter().any(|c| c.manifest.hash == *hash) {
+                            listing.components.push(found);
+                        }
+                    }
+                    Err(e) => listing.problems.push(e),
+                }
+            }
+        }
+        listing.components.sort_by(|a, b| {
+            let (a, b) = (&a.manifest, &b.manifest);
+            a.name
+                .cmp(&b.name)
+                .then_with(|| b.version.cmp(&a.version))
+                .then_with(|| a.hash.cmp(&b.hash))
+        });
+        listing
+    }
+
+    /// Installs a component, and returns it as the store now has it. Installing
+    /// the same file again changes nothing, but repairs one that was damaged.
+    ///
+    /// A version is one file: another file under the same name and version is
+    /// refused until the installed one is [removed](Store::remove).
+    pub fn install(&self, new: New) -> Result<Installed> {
+        let (kind, version) = identify(&new.name, &new.description)?;
+        let hash = Digest::of(new.wasm);
+
+        let mut manifest = Manifest {
+            manifest: MANIFEST_FORMAT,
+            kind,
+            name: new.name,
+            version,
+            hash,
+            symbols: new.symbols,
+            source: new.source,
+            description: new.description,
+        };
+        for found in self.list().components {
+            let old = &found.manifest;
+            if old.hash == manifest.hash {
+                if old.name != manifest.name {
+                    return Err(Error::OtherName {
+                        installed: old.name.clone(),
+                        new: manifest.name,
+                    });
+                }
+                if found.wasm().is_err() {
+                    continue;
+                }
+                if found.shared {
+                    return Ok(found);
+                }
+                // The same file: only what wasn't known before is new.
+                manifest.symbols = old.symbols.or(manifest.symbols);
+                manifest.source = old.source.or(manifest.source);
+                if *old != manifest {
+                    write(&found.dir, MANIFEST, &encode(&manifest))?;
+                }
+                return load(&found.dir, false);
+            }
+            if old.name == manifest.name && old.version == manifest.version {
+                return Err(Error::VersionTaken {
+                    name: manifest.name,
+                    version: manifest.version,
+                    installed: old.hash,
+                });
+            }
+        }
+
+        let dir = self.root.join(manifest.hash.hex());
+        let staged = self.aside("new", &manifest.hash);
+        let placed = fs::create_dir_all(&staged)
+            .map_err(io_error("create", &staged))
+            .and_then(|()| write(&staged, COMPONENT, new.wasm))
+            .and_then(|()| write(&staged, MANIFEST, &encode(&manifest)))
+            .and_then(|()| {
+                // Another process may have installed the same file meanwhile, and
+                // may be using it: only a damaged one makes way.
+                if dir.exists() && !intact(&dir, &manifest.name) {
+                    self.delete(&dir, &manifest.hash)?;
+                }
+                // This fails when there's one already.
+                fs::rename(&staged, &dir).map_err(io_error("create", &dir))
+            });
+        if let Err(e) = placed {
+            let _ = fs::remove_dir_all(&staged);
+            if !intact(&dir, &manifest.name) {
+                return Err(e);
+            }
+        }
+        load(&dir, false)
+    }
+
+    /// Adds a component's debug symbols: the same build, before it was stripped.
+    /// They have to be the ones its release states, or, when it states none, to
+    /// have the component's build id.
+    pub fn add_symbols(&self, component: &Installed, symbols: &[u8]) -> Result<Installed> {
+        let mut manifest = component.manifest.clone();
+        own(component)?;
+        let refuse = |why: String| Error::Symbols {
+            name: component.manifest.name.clone(),
+            version: component.manifest.version.clone(),
+            why,
+        };
+        let found = Digest::of(symbols);
+        match manifest.symbols {
+            Some(expected) if expected != found => {
+                return Err(refuse(format!("their hash is {found}, not {expected}")));
+            }
+            Some(_) => {}
+            None => {
+                let wasm = component.wasm()?;
+                match (wasm::build_id(&wasm), wasm::build_id(symbols)) {
+                    (Some(a), Some(b)) if a == b => {}
+                    (Some(_), Some(_)) => return Err(refuse("their build ids differ".into())),
+                    (None, _) => return Err(refuse("the component has no build id".into())),
+                    (_, None) => return Err(refuse("the symbols have no build id".into())),
+                }
+            }
+        }
+        write(&component.dir, SYMBOLS, symbols)?;
+        if manifest.symbols.is_none() {
+            manifest.symbols = Some(found);
+            write(&component.dir, MANIFEST, &encode(&manifest))?;
+        }
+        load(&component.dir, false)
+    }
+
+    /// Removes a component and its symbols.
+    pub fn remove(&self, component: &Installed) -> Result<()> {
+        own(component)?;
+        self.delete(&component.dir, &component.manifest.hash)
+    }
+
+    /// The component that generates `language` where nothing names one.
+    ///
+    /// - Comline's own (`comline/…`) comes before anyone else's, so installing
+    ///   another one doesn't change what existing projects generate.
+    /// - Of one component's versions, the newest that this tool can talk to.
+    ///   When there's none, the newest, whose use then says why it can't.
+    ///
+    /// `None` when nothing installed generates it.
+    pub fn default_for(&self, language: &str) -> Result<Option<Installed>> {
+        choose(language, self.list().components)
+    }
+
+    /// Moves `dir` aside, then deletes it, so that nothing reads half of it.
+    fn delete(&self, dir: &Path, hash: &Digest) -> Result<()> {
+        let aside = self.aside("old", hash);
+        fs::rename(dir, &aside).map_err(io_error("remove", dir))?;
+        fs::remove_dir_all(&aside).map_err(io_error("remove", &aside))
+    }
+
+    /// A directory of this process's own, which [`entries`] doesn't list.
+    fn aside(&self, what: &str, hash: &Digest) -> PathBuf {
+        self.root
+            .join(format!(".{what}-{}-{}", hash.hex(), unique()))
+    }
+}
+
+impl Installed {
+    /// The component, once it's checked against its hash.
+    pub fn wasm(&self) -> Result<Vec<u8>> {
+        read_checked(&self.dir.join(COMPONENT), &self.manifest.hash)
+    }
+
+    /// Its debug symbols, checked too, or `None` when they aren't installed.
+    pub fn symbols(&self) -> Result<Option<Vec<u8>>> {
+        match &self.manifest.symbols {
+            Some(hash) if self.has_symbols() => {
+                read_checked(&self.dir.join(SYMBOLS), hash).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn has_symbols(&self) -> bool {
+        self.manifest.symbols.is_some() && self.dir.join(SYMBOLS).is_file()
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn generates(&self, language: &str) -> bool {
+        let languages = &self.manifest.description.languages;
+        languages
+            .iter()
+            .any(|l| l.id.eq_ignore_ascii_case(language))
+    }
+
+    fn usable(&self) -> bool {
+        check_description(self.manifest.name.as_str(), &self.manifest.description).is_ok()
+    }
+}
+
+/// [`Store::default_for`], among `components` in [`Listing`]'s order.
+fn choose(language: &str, components: Vec<Installed>) -> Result<Option<Installed>> {
+    let mut offering: Vec<Installed> = components
+        .into_iter()
+        .filter(|c| c.generates(language))
+        .collect();
+    if offering.iter().any(|c| c.manifest.name.is_official()) {
+        offering.retain(|c| c.manifest.name.is_official());
+    }
+    let mut names: Vec<Name> = offering.iter().map(|c| c.manifest.name.clone()).collect();
+    names.dedup();
+    if names.len() > 1 {
+        return Err(Error::Ambiguous {
+            language: language.to_string(),
+            names,
+        });
+    }
+    let at = offering.iter().position(Installed::usable).unwrap_or(0);
+    Ok(offering.into_iter().nth(at))
+}
+
+/// What a component is, by its own description: its kind, and the one version
+/// that everything in it states.
+fn identify(name: &Name, description: &Description) -> Result<(Kind, Version)> {
+    let refuse = |why: String| Error::Description {
+        name: name.clone(),
+        why,
+    };
+    let (kind, versions): (Kind, Vec<&str>) = match (
+        description.languages.as_slice(),
+        description.renderers.as_slice(),
+    ) {
+        ([], []) => return Err(refuse("offers no language and no renderer".into())),
+        (languages, []) => (
+            Kind::Generator,
+            languages.iter().map(|l| l.version.as_str()).collect(),
+        ),
+        ([], renderers) => (
+            Kind::Renderer,
+            renderers.iter().map(|r| r.version.as_str()).collect(),
+        ),
+        _ => {
+            return Err(refuse(
+                "offers both languages and renderers, and a component is one or the other".into(),
+            ))
+        }
+    };
+    let version = versions[0];
+    if let Some(other) = versions.iter().find(|v| **v != version) {
+        return Err(refuse(format!(
+            "states two versions, `{version}` and `{other}`"
+        )));
+    }
+    if version.is_empty() {
+        return Err(refuse("doesn't state its version".into()));
+    }
+    let version = Version::parse(version).map_err(|e| {
+        refuse(format!(
+            "states the version `{version}`, which isn't one: {e}"
+        ))
+    })?;
+    Ok((kind, version))
+}
+
+/// Whether `dir` has the component `name`, undamaged.
+fn intact(dir: &Path, name: &Name) -> bool {
+    load(dir, false).is_ok_and(|c| c.manifest.name == *name && c.wasm().is_ok())
+}
+
+/// A part of a temporary name that no other call uses, here or in another
+/// process.
+fn unique() -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{count}", std::process::id())
+}
+
+fn own(component: &Installed) -> Result<()> {
+    if component.shared {
+        return Err(Error::Shared {
+            name: component.manifest.name.clone(),
+            version: component.manifest.version.clone(),
+        });
+    }
+    Ok(())
+}
+
+/// The component directories in `root`. One that doesn't exist has none.
+fn entries(root: &Path) -> Result<Vec<PathBuf>> {
+    let read = match fs::read_dir(root) {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // A build without a filesystem, which has no store either.
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(Vec::new()),
+        Err(e) => return Err(io_error("read", root)(e)),
+    };
+    let mut dirs = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(io_error("read", root))?;
+        // Anything else isn't the store's: a file a system leaves, or what an
+        // interrupted install did.
+        if Digest::from_hex(&entry.file_name().to_string_lossy()).is_some() {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn load(dir: &Path, shared: bool) -> Result<Installed> {
+    let path = dir.join(MANIFEST);
+    let bytes = fs::read(&path).map_err(io_error("read", &path))?;
+    let bad = |why: String| Error::Manifest {
+        path: path.clone(),
+        why,
+    };
+    // The format first: a newer manifest may have none of the rest.
+    #[derive(Deserialize)]
+    struct Format {
+        manifest: u32,
+    }
+    let format: Format = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    if format.manifest > MANIFEST_FORMAT {
+        return Err(Error::NewerManifest {
+            path,
+            found: format.manifest,
+        });
+    }
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
+    if dir.file_name() != Some(manifest.hash.hex().as_ref()) {
+        return Err(bad(format!(
+            "it's for {}, which isn't this directory",
+            manifest.hash
+        )));
+    }
+    Ok(Installed {
+        manifest,
+        shared,
+        dir: dir.to_path_buf(),
+    })
+}
+
+fn encode(manifest: &Manifest) -> Vec<u8> {
+    let mut text = serde_json::to_vec_pretty(manifest).expect("a manifest is plain data");
+    text.push(b'\n');
+    text
+}
+
+fn read_checked(path: &Path, expected: &Digest) -> Result<Vec<u8>> {
+    let bytes = fs::read(path).map_err(io_error("read", path))?;
+    let found = Digest::of(&bytes);
+    if found != *expected {
+        return Err(Error::Changed {
+            path: path.to_path_buf(),
+            expected: *expected,
+            found,
+        });
+    }
+    Ok(bytes)
+}
+
+/// Writes `dir/name` through a file beside it, so a reader sees the old one or
+/// the new one, never a part.
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let path = dir.join(name);
+    let partial = dir.join(format!(".{name}-{}", unique()));
+    fs::write(&partial, bytes)
+        .and_then(|()| fs::rename(&partial, &path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&partial);
+            io_error("write", &path)(e)
+        })
+}
+
+fn io_error(what: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {
+    let path = path.to_path_buf();
+    move |source| Error::Io { what, path, source }
+}
+
+#[cfg(test)]
+mod tests;

@@ -8,6 +8,7 @@ runs them over a package.
 | Crate | What it is |
 |---|---|
 | [`codegen/`](codegen) (`comline-codegen`) | The contract every generator is built against: the request and response types, the `Registry`, the generator protocol (`serve_stdio`), the shared checks, and `comline.toml`'s definition |
+| [`components/`](components) (`comline-components`) | The store of installed generators and renderers, which the CLI and the language server share |
 | [`conformance/`](conformance) (`comline-conformance`) | The fixture corpus and the harness a generator runs over it, in its own test suite |
 | [`doc-markdown/`](doc-markdown), [`doc-html/`](doc-html) | The official documentation renderers behind `comline doc` |
 

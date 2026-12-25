@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "codegen",      # comline-codegen — the language-neutral contract + Registry
+    "components",   # comline-components — the store of installed generators and renderers
     "conformance",  # comline-conformance — the codegen conformance corpus
     "doc-markdown", # comline-doc-markdown — the official Markdown documentation renderer
     "doc-html",     # comline-doc-html — the official HTML documentation renderer

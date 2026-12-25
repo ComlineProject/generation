@@ -1,0 +1,431 @@
+use comline_codegen::protocol::{LanguageInfo, RendererInfo, VersionsInfo, IR_FORMAT};
+use tempfile::TempDir;
+
+use super::*;
+
+fn store() -> (TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    // Not created yet, as on a machine that has never installed anything.
+    let store = Store::at(dir.path().join("components"));
+    (dir, store)
+}
+
+fn language(id: &str, version: &str) -> LanguageInfo {
+    LanguageInfo {
+        id: id.into(),
+        ext: "x".into(),
+        version: version.into(),
+        versions: VersionsInfo {
+            floor: "1.0.0".into(),
+            changes: vec![],
+            verified_up_to: "1.0.0".into(),
+            forward_compatible: true,
+        },
+        support: vec![],
+        docs: Default::default(),
+    }
+}
+
+fn description(languages: Vec<LanguageInfo>) -> Description {
+    Description {
+        languages,
+        protocols: (0, 0),
+        ir_formats: vec![IR_FORMAT],
+        renderers: vec![],
+    }
+}
+
+fn new<'a>(name: &str, version: &str, wasm: &'a [u8]) -> New<'a> {
+    New {
+        name: name.parse().unwrap(),
+        wasm,
+        description: description(vec![language("rust", version)]),
+        symbols: None,
+        source: None,
+    }
+}
+
+/// A module with nothing but a build id, and `extra` in a section of its own.
+fn module(id: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+    for (name, contents) in [("extra", extra), ("build_id", id)] {
+        wasm.push(0);
+        wasm.push((1 + name.len() + contents.len()) as u8);
+        wasm.push(name.len() as u8);
+        wasm.extend(name.as_bytes());
+        wasm.extend(contents);
+    }
+    wasm
+}
+
+fn names(listing: &Listing) -> Vec<String> {
+    let shown = |c: &Installed| format!("{} {}", c.manifest.name, c.manifest.version);
+    listing.components.iter().map(shown).collect()
+}
+
+/// Everything in the store's directory: nothing may be left behind.
+fn on_disk(store: &Store) -> usize {
+    fs::read_dir(store.root()).unwrap().count()
+}
+
+#[test]
+fn an_installed_component_is_listed_and_read_back() {
+    let (_dir, store) = store();
+    assert!(store.list().components.is_empty() && store.list().problems.is_empty());
+
+    let installed = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert_eq!(installed.manifest.kind, Kind::Generator);
+    assert_eq!(installed.manifest.hash, Digest::of(b"wasm"));
+    assert_eq!(installed.wasm().unwrap(), b"wasm");
+    assert!(!installed.has_symbols());
+
+    let listing = store.list();
+    assert_eq!(listing.components, [installed]);
+    assert_eq!(on_disk(&store), 1);
+}
+
+#[test]
+fn components_are_listed_by_name_with_the_newest_version_first() {
+    let (_dir, store) = store();
+    for (name, version) in [
+        ("comline/rust", "0.9.0"),
+        ("comline/rust", "0.10.0"),
+        ("comline/rust", "0.10.0-rc.1"),
+        ("acme/rust", "1.0.0"),
+    ] {
+        let wasm = format!("{name}{version}");
+        store.install(new(name, version, wasm.as_bytes())).unwrap();
+    }
+    assert_eq!(
+        names(&store.list()),
+        [
+            "acme/rust 1.0.0",
+            "comline/rust 0.10.0",
+            "comline/rust 0.10.0-rc.1",
+            "comline/rust 0.9.0"
+        ]
+    );
+}
+
+#[test]
+fn installing_the_same_file_again_changes_nothing() {
+    let (_dir, store) = store();
+    let first = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    let again = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert_eq!(first, again);
+    assert_eq!(on_disk(&store), 1);
+
+    // What its release adds is kept.
+    let mut stated = new("comline/rust", "0.1.0", b"wasm");
+    stated.source = Some(Digest::of(b"source"));
+    store.install(stated).unwrap();
+    let kept = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert_eq!(kept.manifest.source, Some(Digest::of(b"source")));
+}
+
+#[test]
+fn a_version_is_one_file_and_a_file_has_one_name() {
+    let (_dir, store) = store();
+    let installed = store.install(new("comline/rust", "0.1.0", b"one")).unwrap();
+    let taken = store.install(new("comline/rust", "0.1.0", b"two"));
+    assert!(
+        matches!(taken, Err(Error::VersionTaken { .. })),
+        "{taken:?}"
+    );
+    let renamed = store.install(new("acme/rust", "0.1.0", b"one"));
+    assert!(
+        matches!(renamed, Err(Error::OtherName { .. })),
+        "{renamed:?}"
+    );
+
+    store.remove(&installed).unwrap();
+    store.install(new("comline/rust", "0.1.0", b"two")).unwrap();
+    assert_eq!(on_disk(&store), 1);
+}
+
+#[test]
+fn a_changed_file_is_refused_and_installing_again_repairs_it() {
+    let (_dir, store) = store();
+    let installed = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    fs::write(installed.dir().join(COMPONENT), b"other").unwrap();
+    let changed = installed.wasm();
+    assert!(matches!(changed, Err(Error::Changed { .. })), "{changed:?}");
+
+    let repaired = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert_eq!(repaired.wasm().unwrap(), b"wasm");
+
+    // The same when it's the manifest that can't be read.
+    fs::write(installed.dir().join(MANIFEST), b"{").unwrap();
+    let listing = store.list();
+    assert!(listing.components.is_empty());
+    assert!(matches!(listing.problems[..], [Error::Manifest { .. }]));
+    store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert!(store.list().problems.is_empty());
+    assert_eq!(on_disk(&store), 1);
+}
+
+#[test]
+fn one_unreadable_entry_does_not_hide_the_others() {
+    let (_dir, store) = store();
+    store
+        .install(new("comline/rust", "0.1.0", b"good"))
+        .unwrap();
+    let newer = store.root().join(Digest::of(b"newer").hex());
+    fs::create_dir(&newer).unwrap();
+    fs::write(newer.join(MANIFEST), br#"{ "manifest": 2, "else": [] }"#).unwrap();
+    // Neither is a component, and neither is a problem.
+    fs::write(store.root().join(".DS_Store"), b"").unwrap();
+    fs::create_dir(store.root().join(".new-interrupted")).unwrap();
+
+    let listing = store.list();
+    assert_eq!(names(&listing), ["comline/rust 0.1.0"]);
+    assert!(matches!(
+        listing.problems[..],
+        [Error::NewerManifest { found: 2, .. }]
+    ));
+}
+
+#[test]
+fn a_manifest_in_another_components_directory_is_refused() {
+    let (_dir, store) = store();
+    let installed = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    let elsewhere = store.root().join(Digest::of(b"another").hex());
+    fs::rename(installed.dir(), elsewhere).unwrap();
+    let listing = store.list();
+    assert!(listing.components.is_empty());
+    assert!(matches!(listing.problems[..], [Error::Manifest { .. }]));
+}
+
+#[test]
+fn a_component_has_to_say_what_it_is() {
+    let (_dir, store) = store();
+    let renderer = |version: &str| RendererInfo {
+        id: "markdown".into(),
+        model_versions: vec![1],
+        version: version.into(),
+        sites: true,
+    };
+    let install = |languages, renderers| {
+        let mut new = new("acme/it", "0.1.0", b"wasm");
+        new.description = description(languages);
+        new.description.renderers = renderers;
+        store.install(new)
+    };
+    for (languages, renderers, why) in [
+        (vec![], vec![], "no language and no renderer"),
+        (vec![language("a", "")], vec![], "doesn't state its version"),
+        (vec![language("a", "one")], vec![], "isn't one"),
+        (
+            vec![language("a", "1.0.0"), language("b", "2.0.0")],
+            vec![],
+            "two versions",
+        ),
+        (
+            vec![language("a", "1.0.0")],
+            vec![renderer("1.0.0")],
+            "both",
+        ),
+    ] {
+        let error = install(languages, renderers).unwrap_err().to_string();
+        assert!(error.contains(why), "{error}");
+    }
+    let installed = install(vec![], vec![renderer("0.1.0")]).unwrap();
+    assert_eq!(installed.manifest.kind, Kind::Renderer);
+}
+
+#[test]
+fn symbols_have_to_be_the_components_own() {
+    let (_dir, store) = store();
+    let stripped = module(b"id-1", b"");
+    let symbols = module(b"id-1", b"lines");
+    let installed = store
+        .install(new("comline/rust", "0.1.0", &stripped))
+        .unwrap();
+
+    // Nothing states their hash, so the build id decides.
+    for other in [module(b"id-2", b"lines"), b"not a module".to_vec()] {
+        let refused = store.add_symbols(&installed, &other);
+        assert!(matches!(refused, Err(Error::Symbols { .. })), "{refused:?}");
+    }
+    let with = store.add_symbols(&installed, &symbols).unwrap();
+    assert_eq!(with.symbols().unwrap().unwrap(), symbols);
+    assert_eq!(with.manifest.symbols, Some(Digest::of(&symbols)));
+
+    // Once it's known, the hash decides: the same build id isn't enough.
+    let refused = store.add_symbols(&with, &module(b"id-1", b"other"));
+    assert!(matches!(refused, Err(Error::Symbols { .. })), "{refused:?}");
+
+    fs::write(with.dir().join(SYMBOLS), b"other").unwrap();
+    assert!(matches!(with.symbols(), Err(Error::Changed { .. })));
+
+    // They go with the component.
+    store.remove(&with).unwrap();
+    assert_eq!(on_disk(&store), 0);
+}
+
+#[test]
+fn a_shared_directory_is_read_and_never_changed() {
+    let (dir, own) = store();
+    let provided = Store::at(dir.path().join("provided"));
+    provided
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    let store = own.with_shared(provided.root());
+
+    let shared = store.list().components.remove(0);
+    assert!(shared.shared);
+    assert!(matches!(store.remove(&shared), Err(Error::Shared { .. })));
+    assert!(matches!(
+        store.add_symbols(&shared, b""),
+        Err(Error::Shared { .. })
+    ));
+    // It counts as installed.
+    let again = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert!(again.shared && !store.root().exists());
+
+    // A damaged one is installed for this user instead, and comes first.
+    fs::write(shared.dir().join(COMPONENT), b"other").unwrap();
+    let mine = store
+        .install(new("comline/rust", "0.1.0", b"wasm"))
+        .unwrap();
+    assert!(!mine.shared);
+    assert_eq!(store.list().components, [mine]);
+}
+
+#[test]
+fn comlines_own_generator_is_the_default_at_its_newest_usable_version() {
+    let (_dir, store) = store();
+    let default = || {
+        let found = store.default_for("Rust");
+        found.map(|c| c.map(|c| format!("{} {}", c.manifest.name, c.manifest.version)))
+    };
+    assert_eq!(default().unwrap(), None);
+
+    // With one of someone else's, that one; with two, there's no telling.
+    store.install(new("acme/rust", "9.0.0", b"a")).unwrap();
+    assert_eq!(default().unwrap().unwrap(), "acme/rust 9.0.0");
+    store.install(new("other/rust", "9.0.0", b"o")).unwrap();
+    let error = default().unwrap_err().to_string();
+    assert!(error.contains("`acme/rust`, `other/rust`"), "{error}");
+
+    // One this tool can't talk to is better than none, which would hide why.
+    let mut ahead = new("comline/rust", "0.3.0", b"3");
+    ahead.description.ir_formats = vec![IR_FORMAT + 1];
+    store.install(ahead).unwrap();
+    assert_eq!(default().unwrap().unwrap(), "comline/rust 0.3.0");
+    store.install(new("comline/rust", "0.1.0", b"1")).unwrap();
+    store.install(new("comline/rust", "0.2.0", b"2")).unwrap();
+    assert_eq!(default().unwrap().unwrap(), "comline/rust 0.2.0");
+
+    assert!(store.default_for("cobol").unwrap().is_none());
+}
+
+#[test]
+fn many_installs_at_once_leave_one_component() {
+    let (_dir, store) = store();
+    // Each round starts with nothing installed, which is where they race.
+    for round in 0..50 {
+        let version = format!("0.1.{round}");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    let installed =
+                        store.install(new("comline/rust", &version, version.as_bytes()));
+                    assert_eq!(installed.unwrap().wasm().unwrap(), version.as_bytes());
+                });
+            }
+        });
+        assert_eq!(on_disk(&store), round + 1);
+    }
+}
+
+#[test]
+fn names_and_hashes_are_checked_when_read() {
+    for good in ["comline/rust", "acme/rust-2", "a1/b"] {
+        assert_eq!(good.parse::<Name>().unwrap().as_str(), good);
+    }
+    for bad in [
+        "rust",
+        "/rust",
+        "comline/",
+        "a/b/c",
+        "Comline/rust",
+        "comline/ru st",
+        "../rust",
+        "-a/b",
+        "a/b-",
+        "1a/b",
+        "",
+    ] {
+        assert!(bad.parse::<Name>().is_err(), "{bad}");
+    }
+    let digest = Digest::of(b"wasm");
+    assert_eq!(digest.to_string().parse::<Digest>().unwrap(), digest);
+    let capitals = format!("blake3:{}", digest.hex().to_uppercase());
+    for bad in [
+        digest.hex(),
+        capitals,
+        "blake3:00".into(),
+        "sha256:00".into(),
+    ] {
+        assert!(bad.parse::<Digest>().is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_truncated_module_has_no_build_id() {
+    let whole = module(b"id", b"lines");
+    assert_eq!(wasm::build_id(&whole), Some(&b"id"[..]));
+    for end in 0..whole.len() {
+        assert_eq!(wasm::build_id(&whole[..end]), None, "{end}");
+    }
+    assert_eq!(
+        wasm::build_id(b"\0asm\x01\0\0\0\0\xff\xff\xff\xff\xff"),
+        None
+    );
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "macos")))]
+fn the_store_is_in_the_data_directory_unless_it_is_moved() {
+    let root = |vars: &[(&str, &str)]| {
+        let vars = vars.to_vec();
+        root_from(move |name| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.into()))
+    };
+    let home = ("HOME", "/home/me");
+    let expected = |path: &str| Some(PathBuf::from(path));
+    assert_eq!(
+        root(&[home]),
+        expected("/home/me/.local/share/comline/components")
+    );
+    assert_eq!(
+        root(&[home, ("XDG_DATA_HOME", "/data")]),
+        expected("/data/comline/components")
+    );
+    assert_eq!(
+        root(&[home, ("XDG_DATA_HOME", "data")]),
+        expected("/home/me/.local/share/comline/components")
+    );
+    assert_eq!(root(&[home, (COMPONENTS_ENV, "/it")]), expected("/it"));
+    assert_eq!(root(&[(COMPONENTS_ENV, "")]), None);
+}
