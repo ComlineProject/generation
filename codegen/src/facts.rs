@@ -203,7 +203,7 @@ pub fn addressing(
             facts.functions.iter().find(|ff| ff.name == *f).map(|ff| ff.number).ok_or_else(|| {
                 eyre!(
                     "protocol `{namespace}::{name}`, function `{f}`: the facts have no wire number for it, so they \
-                     are older than the schema; run `comline build`, then run `comline generation` again"
+                     are older than the schema; run `comline package build`, then run `comline generation` again"
                 )
             })
         })
@@ -263,7 +263,7 @@ fn missing(
     let Some(facts) = req_facts else {
         return eyre!(
             "{why}, and the request carries no facts: `comline generation` supplies them from the package's build \
-             history (run `comline build` first)"
+             history (run `comline package build` first)"
         );
     };
     if connections::is_dependency(packages, namespace) {
@@ -282,7 +282,7 @@ fn missing(
     });
     eyre!(
         "{why}, and the package's facts hold no protocol `{name}` in namespace `{namespace}`{}: a new protocol \
-         has none until `comline build` records it, so run `comline build`, then `comline generation` again. The \
+         has none until `comline package build` records it, so run `comline package build`, then `comline generation` again. The \
          facts hold: {held}",
         elsewhere.unwrap_or_default()
     )
@@ -584,13 +584,13 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
     let facts = req.facts.as_ref().ok_or_else(|| {
         eyre!(
             "{runs}, and the request carries no facts: `comline generation` supplies them from the package's \
-             build history (run `comline build` first)"
+             build history (run `comline package build` first)"
         )
     })?;
     let id = facts.id.as_deref().ok_or_else(|| {
         eyre!(
             "{runs} and identifies the package by its `id`, and version {} was built without one: run \
-             `comline build`, which writes one into config.idp",
+             `comline package build`, which writes one into config.idp",
             facts.version
         )
     })?;
@@ -618,7 +618,7 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
     wire_entries.dedup();
     for (kind, what) in [(0, "format"), (1, "envelope"), (2, "handshake")] {
         if !wire_entries.iter().any(|e| e.kind == kind) {
-            bail!("the package's facts record no {what} for its connection, whose `{}` handshake compares schemas per protocol: run `comline build`", connection.handshake);
+            bail!("the package's facts record no {what} for its connection, whose `{}` handshake compares schemas per protocol: run `comline package build`", connection.handshake);
         }
     }
 
@@ -843,13 +843,13 @@ mod tests {
         // having no numbers in the package's facts, and says why.
         let error = addressing(&req, namespace, name, parameters, functions).unwrap_err().to_string();
         assert!(error.contains("`localdeps/greeting::Foo`") && error.contains("core#277"), "{error}");
-        assert!(!error.contains("comline build"), "{error}");
+        assert!(!error.contains("comline package build"), "{error}");
         // Without the dependency's name, `Foo` looks like the package's own.
         let mut undeclared = request(&["Chat"]);
         undeclared.facts = req.facts.clone();
         undeclared.dependencies.clear();
         let error = addressing(&undeclared, namespace, name, parameters, functions).unwrap_err().to_string();
-        assert!(!error.contains("core#277") && error.contains("comline build"), "{error}");
+        assert!(!error.contains("core#277") && error.contains("comline package build"), "{error}");
         // With it, it has the position it would have without facts, and no
         // checks to run.
         let at = addressing_in(&req, namespace, name, parameters, functions).unwrap();
@@ -962,7 +962,7 @@ mod tests {
         assert!(error.contains("`chat/user::Chat`"), "{error}");
         assert!(error.contains("no protocol `Chat` in namespace `chat/user`"), "{error}");
         assert!(error.contains("`Chat`, in namespace `chat::admin`"), "{error}");
-        assert!(error.contains("comline build") && error.contains("chat::admin::Chat"), "{error}");
+        assert!(error.contains("comline package build") && error.contains("chat::admin::Chat"), "{error}");
         // It's the package's own, so there's nothing to wait for in core.
         assert!(!error.contains("core#277") && !error.contains("dependency"), "{error}");
 
@@ -977,7 +977,7 @@ mod tests {
         let (namespace, name, parameters, _) = foo(&req);
         let error = missing(req.facts.as_ref(), req.packages(), namespace, name, parameters).to_string();
         assert!(error.contains("a dependency's schema") && error.contains("core#277"), "{error}");
-        assert!(!error.contains("comline build"), "{error}");
+        assert!(!error.contains("comline package build"), "{error}");
 
         // No facts at all is its own message.
         let error = missing(None, req.packages(), "api", "Chat", parameters).to_string();

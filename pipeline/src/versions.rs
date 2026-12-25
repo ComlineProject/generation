@@ -144,7 +144,7 @@ pub fn expand_versions(
             if releases.is_empty() {
                 return Err(miette!(
                     "`package_versions = \"all\"` generates every release, and there's none yet; \
-                     run `comline release`, or name the builds to generate"
+                     run `comline package release`, or name the builds to generate"
                 ));
             }
             releases
