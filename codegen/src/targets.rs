@@ -3,7 +3,7 @@
 //!
 //! `config.idp` declares each language a package generates for, with the
 //! oldest toolchain its generated code must build on: `rust#1.85.0`. That
-//! declaration is a promise consumers rely on, so `comline build` proves
+//! declaration is a promise consumers rely on, so `comline package build` proves
 //! every one before a version is frozen ([`check_declared`]), `comline
 //! generation` holds each target to the same rules ([`resolve`]), and the
 //! language server shows them as they're typed:
@@ -231,7 +231,7 @@ pub struct Findings {
     pub unverified: Vec<Diagnostic>,
 }
 
-/// `comline build`'s check: every language `package` declares, proven at its
+/// `comline package build`'s check: every language `package` declares, proven at its
 /// declared version. Every problem is gathered, so a package with several
 /// sees them all at once.
 pub fn check_declared(registry: &Registry, package: &Package) -> Findings {

@@ -87,7 +87,7 @@ fn known(text: &'static str) -> LangVersion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Versions {
     /// The oldest version it generates for: what it registers under, and
-    /// what `comline new` scaffolds.
+    /// what `comline package new` scaffolds.
     pub floor: &'static str,
     /// Every version above the floor where its output or support changes,
     /// oldest first. Between two boundaries the output is the same.

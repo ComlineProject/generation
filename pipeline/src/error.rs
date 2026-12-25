@@ -13,7 +13,7 @@ use comline_core::package::build::cas::object_store::StoreError;
 /// store is one this build of comline can't use.
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum HistoryError {
-    #[error("no builds found in `{}` — run `comline build` first", .0.display())]
+    #[error("no builds found in `{}` — run `comline package build` first", .0.display())]
     NothingBuilt(PathBuf),
 
     /// Core's own message: which format the store is in, and that nothing

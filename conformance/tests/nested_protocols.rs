@@ -59,6 +59,6 @@ fn a_protocol_in_another_namespace_is_not_found_and_says_so() {
     req.schemas[0].0 = "chat/user".into();
     let error = facts::check(&req).unwrap_err().to_string();
     assert!(error.contains("no protocol `Admin` in namespace `chat/user`"), "{error}");
-    assert!(error.contains("chat::admin::Admin") && error.contains("comline build"), "{error}");
+    assert!(error.contains("chat::admin::Admin") && error.contains("comline package build"), "{error}");
     assert!(!error.contains("core#277"), "{error}");
 }
