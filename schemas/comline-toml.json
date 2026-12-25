@@ -76,7 +76,7 @@
           "type": "string"
         },
         "renderer": {
-          "description": "A renderer outside this binary: a path to a `.wasm` (run sandboxed\nunder wasmtime) or to an executable, relative to `comline.toml`'s\ndirectory, run exactly like an external `generator`. Unset, the\nbuilt-in renderer for `format` is used.",
+          "description": "A renderer outside this binary: a path to a `.wasm` (run\nsandboxed) or to an executable, relative to `comline.toml`'s\ndirectory, run exactly like an external `generator`. Unset, the\nbuilt-in renderer for `format` is used.",
           "type": "string"
         },
         "timeout": {
@@ -305,7 +305,7 @@
           "type": "boolean"
         },
         "generator": {
-          "description": "A generator outside this binary: a path to a `.wasm` (run sandboxed\nunder wasmtime) or to an executable, relative to `comline.toml`'s\ndirectory. Unset, the built-in generator for `language` is used.",
+          "description": "A generator outside this binary: a path to a `.wasm` (run\nsandboxed) or to an executable, relative to `comline.toml`'s\ndirectory. Unset, the built-in generator for `language` is used.",
           "type": "string"
         },
         "lang_version": {

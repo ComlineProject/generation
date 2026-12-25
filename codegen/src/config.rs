@@ -246,8 +246,8 @@ pub struct Doc {
     /// documents one version instead.
     #[schemars(extend("default" = "all"))]
     pub versions: Option<DocVersions>,
-    /// A renderer outside this binary: a path to a `.wasm` (run sandboxed
-    /// under wasmtime) or to an executable, relative to `comline.toml`'s
+    /// A renderer outside this binary: a path to a `.wasm` (run
+    /// sandboxed) or to an executable, relative to `comline.toml`'s
     /// directory, run exactly like an external `generator`. Unset, the
     /// built-in renderer for `format` is used.
     pub renderer: Option<String>,
@@ -440,8 +440,8 @@ pub struct Target {
     #[serde(default)]
     #[schemars(transform = no_default)]
     pub language: String,
-    /// A generator outside this binary: a path to a `.wasm` (run sandboxed
-    /// under wasmtime) or to an executable, relative to `comline.toml`'s
+    /// A generator outside this binary: a path to a `.wasm` (run
+    /// sandboxed) or to an executable, relative to `comline.toml`'s
     /// directory. Unset, the built-in generator for `language` is used.
     pub generator: Option<String>,
     /// The wall-time limit for each call to `generator`, in seconds.
