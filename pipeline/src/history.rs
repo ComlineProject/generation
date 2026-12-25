@@ -12,7 +12,9 @@ use comline_core::package::build::cas::object_store::{ensure_compatible_store, S
 use comline_core::package::build::cas::objects::{Commit, EntryMode, Tree};
 use comline_core::package::build::cas::storage::Hash;
 use comline_core::package::build::cas::{refs, ObjectStore};
-use comline_core::package::config::ir::frozen::cas::blob::{read_config, StoredConfigs};
+use comline_core::package::config::ir::frozen::cas::blob::{
+    read_config, StoredConfigs, DEPENDENCY_PREFIX,
+};
 use comline_core::package::config::ir::frozen::FrozenUnit as ConfigUnit;
 use comline_core::schema::ir::frozen::cas::blob::load_schema_from_tree;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
@@ -69,15 +71,19 @@ fn walk(store: &ObjectStore, head: Hash) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let mut next = Some(head);
     while let Some(hash) = next {
-        let bytes = store
-            .read(&hash)
-            .map_err(|e| miette::miette!("failed to read commit {hash}: {e:#}"))?;
-        let commit = Commit::from_bytes(&bytes)
-            .map_err(|e| miette::miette!("corrupt commit {hash}: {e:#}"))?;
+        let commit = read_commit(store, &hash)?;
         next = commit.parents.first().copied();
         entries.push(Entry { hash, commit });
     }
     Ok(entries)
+}
+
+/// The commit `hash`.
+pub fn read_commit(store: &ObjectStore, hash: &Hash) -> Result<Commit> {
+    let bytes = store
+        .read(hash)
+        .map_err(|e| miette::miette!("failed to read commit {hash}: {e:#}"))?;
+    Commit::from_bytes(&bytes).map_err(|e| miette::miette!("corrupt commit {hash}: {e:#}"))
 }
 
 /// Resolve `HEAD`, a version string, or a full/short (>= 4 char) commit hash to a
@@ -109,14 +115,18 @@ pub fn resolve<'a>(history: &'a [Entry], spec: &str) -> Result<&'a Commit> {
     ))
 }
 
-/// The package config `commit` was built with; empty for a commit made
-/// before config was stored.
-pub fn load_config(store: &ObjectStore, commit: &Commit) -> Result<Vec<ConfigUnit>> {
+/// What `commit` stored, by entry.
+fn root_tree(store: &ObjectStore, commit: &Commit) -> Result<Tree> {
     let root_bytes = store
         .read(&commit.tree)
         .map_err(|e| miette::miette!("failed to read root tree: {e:#}"))?;
-    let root =
-        Tree::from_bytes(&root_bytes).map_err(|e| miette::miette!("corrupt root tree: {e:#}"))?;
+    Tree::from_bytes(&root_bytes).map_err(|e| miette::miette!("corrupt root tree: {e:#}"))
+}
+
+/// The package config `commit` was built with; empty for a commit made
+/// before config was stored.
+pub fn load_config(store: &ObjectStore, commit: &Commit) -> Result<Vec<ConfigUnit>> {
+    let root = root_tree(store, commit)?;
     root.entries
         .iter()
         .find(|e| e.name == "config" && e.mode == EntryMode::Blob)
@@ -129,11 +139,7 @@ pub fn load_config(store: &ObjectStore, commit: &Commit) -> Result<Vec<ConfigUni
 /// Every config `commit` holds: the package's own and each vendored
 /// dependency's, for the wire entries its changelogs are judged under.
 pub fn load_stored_configs(store: &ObjectStore, commit: &Commit) -> Result<StoredConfigs> {
-    let root_bytes = store
-        .read(&commit.tree)
-        .map_err(|e| miette::miette!("failed to read root tree: {e:#}"))?;
-    let root =
-        Tree::from_bytes(&root_bytes).map_err(|e| miette::miette!("corrupt root tree: {e:#}"))?;
+    let root = root_tree(store, commit)?;
     StoredConfigs::read(store, &root)
         .map_err(|e| miette::miette!("failed to read the package's configs: {e:#}"))
 }
@@ -145,11 +151,7 @@ pub fn load_provenance(
     store: &ObjectStore,
     commit: &Commit,
 ) -> Result<comline_core::compat::StoredProvenance> {
-    let root_bytes = store
-        .read(&commit.tree)
-        .map_err(|e| miette::miette!("failed to read root tree: {e:#}"))?;
-    let root =
-        Tree::from_bytes(&root_bytes).map_err(|e| miette::miette!("corrupt root tree: {e:#}"))?;
+    let root = root_tree(store, commit)?;
     Ok(comline_core::compat::StoredProvenance::of([&root]))
 }
 
@@ -157,14 +159,41 @@ pub fn load_provenance(
 /// order. Vendored dependencies (`dep_<name>` trees) aren't this package's
 /// schemas and are skipped.
 pub fn load_schemas(store: &ObjectStore, commit: &Commit) -> Result<Vec<Vec<FrozenUnit>>> {
-    let root_bytes = store
-        .read(&commit.tree)
-        .map_err(|e| miette::miette!("failed to read root tree: {e:#}"))?;
-    let root =
-        Tree::from_bytes(&root_bytes).map_err(|e| miette::miette!("corrupt root tree: {e:#}"))?;
+    let root = root_tree(store, commit)?;
+    schemas_in(store, &root)
+}
 
+/// Every schema of the dependency `name` that `commit` vendored, as the
+/// dependency's own compile froze it: with its own names, where
+/// [`load_schemas`] has the package's for them. The schemas of the packages
+/// it depends on, and `std`'s, are among them. Empty when `commit` has no
+/// such dependency.
+pub fn load_dependency(
+    store: &ObjectStore,
+    commit: &Commit,
+    name: &str,
+) -> Result<Vec<Vec<FrozenUnit>>> {
+    let root = root_tree(store, commit)?;
+    let entry = format!("{DEPENDENCY_PREFIX}{name}");
+    let Some(vendored) = root
+        .entries
+        .iter()
+        .find(|e| e.mode == EntryMode::Tree && e.name == entry)
+    else {
+        return Ok(vec![]);
+    };
+    let bytes = store
+        .read(&vendored.hash)
+        .map_err(|e| miette::miette!("failed to read dependency `{name}`: {e:#}"))?;
+    let tree = Tree::from_bytes(&bytes)
+        .map_err(|e| miette::miette!("corrupt dependency `{name}`: {e:#}"))?;
+    schemas_in(store, &tree)
+}
+
+/// The frozen units of each schema of `tree`, in tree order.
+fn schemas_in(store: &ObjectStore, tree: &Tree) -> Result<Vec<Vec<FrozenUnit>>> {
     let mut schemas = Vec::new();
-    for entry in &root.entries {
+    for entry in &tree.entries {
         if entry.mode != EntryMode::Tree || !entry.name.starts_with("schema_") {
             continue;
         }

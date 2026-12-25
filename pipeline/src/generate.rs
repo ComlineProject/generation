@@ -25,6 +25,7 @@ use comline_codegen::{
 };
 use comline_core::diagnostics::{Diagnostic, Severity};
 use comline_core::package::build;
+use comline_core::package::build::cas::storage::Hash;
 use comline_core::package::config::dependency::DependencyConfig;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
@@ -37,7 +38,7 @@ use miette::{miette, Result, WrapErr};
 use crate::error::core_err;
 use crate::history;
 use crate::linking::{
-    absolute, check_own_output, crate_overrides, dependency_schemas, drop_own_generators,
+    absolute, built_dependency_schemas, check_own_output, crate_overrides, drop_own_generators,
     matching_build, plan_links, relative, stale_copies, Claim, LinkedCrate, Linking, Links,
     DEPS_DIR,
 };
@@ -625,7 +626,7 @@ fn generate_into(
         let mut links_of_versions = Vec::with_capacity(versions.len());
         for gv in &versions {
             links_of_versions.push(match (&gv.facts, linking_here.as_deref_mut()) {
-                (FactsSource::Commit(_), Some(linking)) => {
+                (FactsSource::Commit(commit), Some(linking)) => {
                     let (mut version_linked, copies) = version_links(
                         Copying {
                             registry,
@@ -638,8 +639,9 @@ fn generate_into(
                         },
                         &linked,
                         &dirs,
+                        package_dir,
                         gv,
-                        &live,
+                        commit,
                     )?;
                     notes.extend(one_name_per_crate(&mut version_linked));
                     (version_linked, copies)
@@ -1104,17 +1106,19 @@ struct Copying<'a> {
     configurations: &'a Configurations,
 }
 
-/// The packages `gv`, a built version, links its dependencies to: the
-/// working tree's crate (`linked`) for each dependency whose schemas are the
-/// working tree's; else a copy as the dependency's build with its schemas
-/// had it, generated under the target's `deps/` once (cli#192), and called
-/// by a name of its own. Returns them, and each copy's name and root.
+/// The packages `gv`, the version the build `commit` of the package at
+/// `package_dir` made, links its dependencies to: the working tree's crate
+/// (`linked`) for each dependency whose schemas are the working tree's; else a
+/// copy as the dependency's build with its schemas had it, generated under the
+/// target's `deps/` once (cli#192), and called by a name of its own. Returns
+/// them, and each copy's name and root.
 fn version_links(
     copying: Copying,
     linked: &BTreeMap<String, LinkedPackage>,
     dirs: &BTreeMap<String, (PathBuf, Configuration)>,
+    package_dir: &Path,
     gv: &Version,
-    live: &WorkingTree,
+    commit: &Hash,
 ) -> Result<(BTreeMap<String, LinkedPackage>, Vec<(String, PathBuf)>)> {
     let Copying {
         registry,
@@ -1126,11 +1130,13 @@ fn version_links(
         configurations,
     } = copying;
     let version = &gv.package_version;
+    let store = history::open_store(package_dir)?;
+    let commit = history::read_commit(&store, commit)?;
     let mut version_linked = linked.clone();
     let mut copies = Vec::new();
     for (name, package) in &mut version_linked {
-        let theirs = dependency_schemas(&gv.schemas, &gv.provenance, name);
-        if theirs == dependency_schemas(live.schemas, live.provenance, name) {
+        let theirs = built_dependency_schemas(&store, &commit, gv, name)?;
+        if theirs == package.ir_hashes {
             continue;
         }
         let Some((dir, config)) = dirs.get(name) else {
@@ -1177,6 +1183,7 @@ fn version_links(
             source: PackageSource::Path(relative(from, &root)),
             alias: Some(format!("{name}_{hash}")),
             package: copy,
+            ir_hashes: theirs,
         };
         copies.push((name.clone(), root));
     }
@@ -2363,6 +2370,131 @@ mod tests {
         assert!(error.contains("dependencies = \"inline\""), "{error}");
     }
 
+    /// [`per_schema`]'s files and a `hashes` file: the IR hash the code expects
+    /// of each schema of a linked dependency.
+    fn with_hashes(req: &GenerateRequest) -> eyre::Result<Vec<GeneratedFile>> {
+        let mut hashes = String::new();
+        for (namespace, units) in &req.schemas {
+            if let Some(linked) = comline_codegen::linking::linked_namespace(req, namespace) {
+                let hash = linked.ir_hash(units);
+                hashes += &format!("{}::{} {hash:#018x}\n", linked.name, linked.namespace);
+            }
+        }
+        let mut files = per_schema(req)?;
+        files.push(GeneratedFile {
+            path: PathBuf::from("hashes.rs"),
+            contents: hashes,
+        });
+        Ok(files)
+    }
+
+    /// The file of `version` that ends in `path`.
+    fn text<'v>(version: &'v PlannedVersion, path: &str) -> &'v str {
+        let file = version.files.iter().find(|f| f.path.ends_with(path));
+        std::str::from_utf8(&file.unwrap_or_else(|| panic!("no `{path}`")).contents).unwrap()
+    }
+
+    /// `app`, which depends on `shared` and on `base`, which it calls `units`;
+    /// `shared` depends on it too, as `base`. `app` has `comline_toml`, the
+    /// others `theirs`.
+    fn app_calling_base_units(dir: &Path, comline_toml: &str, theirs: &str) -> PathBuf {
+        let app = dir.join("app");
+        named(&dir.join("base"), "base", "0003", &[], theirs);
+        let shared = dir.join("shared");
+        named(&shared, "shared", "0002", &[("base", "../base")], theirs);
+        let line = "use base::api::Point\n\nstruct Line {\n    to: Point\n}\n";
+        std::fs::write(shared.join("src/api.ids"), line).unwrap();
+        let dependencies = [("shared", "../shared"), ("units", "../base")];
+        named(&app, "app", "0001", &dependencies, comline_toml);
+        app
+    }
+
+    /// A dependency's crate is known by the dependency's own compile. The
+    /// package's copy of its schemas says `units::api::Point`, as the package
+    /// calls `base`: hashed, it's no crate's of `shared`.
+    #[test]
+    fn a_dependency_is_linked_whatever_the_package_calls_its_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = app_calling_base_units(temp.path(), LINKED, LINKED);
+        let generate = |dir: &Path| {
+            generate_package(
+                Located::find(dir).unwrap(),
+                &Overrides::default(),
+                &registry(with_hashes),
+                &mut Recorder::default(),
+            )
+        };
+        for package in ["base", "shared"] {
+            write(&generate(&temp.path().join(package)).unwrap());
+        }
+        let plan = generate(&app).unwrap();
+
+        let record = temp.path().join("shared/generated/rust").join(RECORD_FILE);
+        let record = Record::from_toml(&std::fs::read_to_string(record).unwrap()).unwrap();
+        let hashes = text(&plan.targets[0].versions[0], "hashes.rs");
+        let expected = format!("shared::api {}\n", record.schemas["api"]);
+        assert!(hashes.contains(&expected), "{hashes}");
+    }
+
+    /// The same for an older version, whose `shared` is looked for among the
+    /// builds of `shared`.
+    #[test]
+    fn an_older_version_finds_a_dependency_whatever_it_calls_its_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = app_calling_base_units(temp.path(), VERSIONS_LINKED, "");
+        let shared = temp.path().join("shared");
+        build(&temp.path().join("base"));
+        build(&shared);
+        let old = build(&app);
+        std::fs::write(shared.join("src/other.ids"), "enum Other {\n    Two\n}\n").unwrap();
+        build(&shared);
+        let new = build(&app);
+
+        let overrides = Overrides {
+            package_versions: Some(VersionSpec::List(vec![old, new])),
+            ..Overrides::default()
+        };
+        let plan = generate_package(
+            Located::find(&app).unwrap(),
+            &overrides,
+            &registry(with_hashes),
+            &mut Recorder::default(),
+        )
+        .unwrap();
+
+        // Each version's code expects the crate it links.
+        let target = plan.targets.iter().find(|t| t.package == app).unwrap();
+        let deps = absolute(&app.join("generated/rust/deps")).unwrap();
+        let mut expected = Vec::new();
+        for of in &plan.targets {
+            let root = of
+                .root
+                .as_ref()
+                .and_then(|root| root.strip_prefix(&deps).ok());
+            let Some(name) = root.map(|root| root.display().to_string()) else {
+                continue;
+            };
+            if name.starts_with("shared") {
+                let record = Record::from_toml(text(&of.versions[0], RECORD_FILE)).unwrap();
+                expected.push((name, format!("shared::other {}\n", record.schemas["other"])));
+            }
+        }
+        expected.sort();
+        assert_eq!(expected.len(), 2, "{expected:?}");
+        assert_eq!(expected[0].0, "shared");
+        let [old, new] = &target.versions[..] else {
+            panic!("two versions")
+        };
+        assert!(
+            text(old, "hashes.rs").contains(&expected[1].1),
+            "{expected:?}"
+        );
+        assert!(
+            text(new, "hashes.rs").contains(&expected[0].1),
+            "{expected:?}"
+        );
+    }
+
     /// cli#190: one package reached from two directories is linked once when
     /// both generate the same crate, and refused when they don't.
     #[test]
@@ -2430,6 +2562,7 @@ mod tests {
             package: "shared".into(),
             source: PackageSource::Path(path.into()),
             alias: None,
+            ir_hashes: BTreeMap::new(),
         };
         let mut linked = BTreeMap::from([
             ("common".to_string(), at("deps/shared")),

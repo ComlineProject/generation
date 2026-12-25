@@ -165,6 +165,7 @@ fn request_for(
                         package: d.to_string(),
                         source: PackageSource::Path(format!("deps/{d}")),
                         alias: None,
+                        ir_hashes: Default::default(),
                     };
                     (d.to_string(), package)
                 })

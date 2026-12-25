@@ -521,6 +521,7 @@ mod tests {
                 package: "shared".into(),
                 source: protocol::PackageSource::Path("deps/shared".into()),
                 alias: None,
+                ir_hashes: BTreeMap::new(),
             },
         )]);
         req.wire = BTreeMap::from([
