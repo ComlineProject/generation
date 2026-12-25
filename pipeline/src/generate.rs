@@ -653,8 +653,8 @@ fn generate_into(
         // only those are checked or generated.
         let working: BTreeSet<&String> = links_of_versions
             .iter()
-            .flat_map(|(_, copies)| {
-                linked
+            .flat_map(|(version_linked, copies)| {
+                version_linked
                     .keys()
                     .filter(move |name| !copies.iter().any(|(copy, _)| copy == *name))
             })
@@ -751,8 +751,8 @@ fn generate_into(
                 None => vec![],
             },
         };
-        // The crates the working tree links, which a version links unless it
-        // has a copy of its own.
+        // The crates the working tree links, which a version that has the
+        // dependency links unless it has a copy of its own.
         let working_roots: Vec<PathBuf> = planned.links.iter().map(|l| l.root.clone()).collect();
         for (gv, (version_linked, copies)) in versions.iter().zip(links_of_versions) {
             for (name, root) in &copies {
@@ -760,12 +760,6 @@ fn generate_into(
                     planned.links.push(link(name.clone(), root.clone(), None));
                 }
             }
-            // Whether this version links `link`: its copy, or the working
-            // tree's crate where it has none.
-            let links_to = |link: &PlannedLink| match copies.iter().find(|(n, _)| *n == link.name) {
-                Some((_, root)) => *root == link.root,
-                None => working_roots.contains(&link.root),
-            };
 
             let package = gv.package(&context.config.name.value, &declared_wire);
             // The type each wire profile the package uses maps to in this
@@ -812,6 +806,14 @@ fn generate_into(
             for diagnostic in checks::generation(&request, resolved, connections_doc.as_deref()) {
                 report(host, &t.language, &diagnostic)?;
             }
+            // Whether this version links `link`: its copy, or the working
+            // tree's crate where it has none.
+            let links_to = |link: &PlannedLink| match copies.iter().find(|(n, _)| *n == link.name) {
+                Some((_, root)) => *root == link.root,
+                None => {
+                    request.linked.contains_key(&link.name) && working_roots.contains(&link.root)
+                }
+            };
             // The wire mappings each crate this version links has its protocols
             // use, from this request: what the target expects of it beside
             // its own options.
@@ -1112,6 +1114,10 @@ struct Copying<'a> {
 /// copy as the dependency's build with its schemas had it, generated under the
 /// target's `deps/` once (cli#192), and called by a name of its own. Returns
 /// them, and each copy's name and root.
+///
+/// The dependencies are the version's, not the working tree's: one the package
+/// took on since is left out, and one it dropped since is refused where the
+/// version's code names it, as nothing says where its crate is.
 fn version_links(
     copying: Copying,
     linked: &BTreeMap<String, LinkedPackage>,
@@ -1130,9 +1136,19 @@ fn version_links(
         configurations,
     } = copying;
     let version = &gv.package_version;
+    let dropped = |name: &&String| !linked.contains_key(*name) && gv.uses(name);
+    if let Some(name) = gv.dependencies.iter().find(dropped) {
+        return Err(miette!(
+            "version `{version}` was built against `{name}`, which the package no longer has as a \
+             dependency, so there's no crate of it to link: generate `{version}` with \
+             `dependencies = \"inline\"`"
+        ));
+    }
+
     let store = history::open_store(package_dir)?;
     let commit = history::read_commit(&store, commit)?;
     let mut version_linked = linked.clone();
+    version_linked.retain(|name, _| gv.dependencies.contains(name));
     let mut copies = Vec::new();
     for (name, package) in &mut version_linked {
         let theirs = built_dependency_schemas(&store, &commit, gv, name)?;
@@ -2368,6 +2384,84 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("dependencies = \"inline\""), "{error}");
+    }
+
+    /// The plan of the built `versions` of `app`.
+    fn plan_versions(app: &Path, versions: &[&String]) -> Result<Plan> {
+        let versions = versions.iter().map(|v| v.to_string()).collect();
+        let overrides = Overrides {
+            package_versions: Some(VersionSpec::List(versions)),
+            ..Overrides::default()
+        };
+        plan(app, &overrides)
+    }
+
+    /// A version from before the package had a dependency has nothing of it to
+    /// link, and no say in how the crate the other versions link is generated.
+    #[test]
+    fn a_version_from_before_a_dependency_links_nothing_for_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (app, shared) = (temp.path().join("app"), temp.path().join("shared"));
+        named(&shared, "shared", "0002", &[], "");
+        // With a protocol, a wire mapping is part of how its crate is generated.
+        let ping = "protocol Ping {\n    function ping() -> u32;\n}\n";
+        std::fs::write(shared.join("src/api.ids"), ping).unwrap();
+        named(&app, "app", "0001", &[], VERSIONS_LINKED);
+        let before = build(&app);
+        let dependencies = [("shared", "../shared")];
+        named(&app, "app", "0001", &dependencies, VERSIONS_LINKED);
+        let after = build(&app);
+        assert_ne!(before, after);
+
+        let alone = plan_versions(&app, &[&before]).unwrap();
+        assert_eq!(alone.targets.len(), 1, "no crate of `shared`");
+        assert!(alone.targets[0].links.is_empty());
+
+        for versions in [[&before, &after], [&after, &before]] {
+            let plan = plan_versions(&app, &versions).unwrap();
+            let target = plan.targets.iter().find(|t| t.package == app).unwrap();
+            assert_eq!(target.versions.len(), 2);
+            let [link] = &target.links[..] else {
+                panic!("one crate of `shared`")
+            };
+            let expects = link.expects.as_ref().unwrap();
+            assert!(
+                expects.parts.keys().any(|part| part.starts_with("wire")),
+                "{expects:?}"
+            );
+        }
+    }
+
+    /// A dependency the package has dropped or renamed since is nowhere to be
+    /// linked: a version whose code names it is refused. One that only
+    /// declared it doesn't need it.
+    #[test]
+    fn a_version_using_a_dependency_the_package_dropped_is_refused() {
+        let plan_with = |api: &str| {
+            let temp = tempfile::tempdir().unwrap();
+            let app = temp.path().join("app");
+            named(&temp.path().join("shared"), "shared", "0002", &[], "");
+            let dependencies = [("shared", "../shared")];
+            named(&app, "app", "0001", &dependencies, VERSIONS_LINKED);
+            std::fs::write(app.join("src/api.ids"), api).unwrap();
+            let version = build(&app);
+            let dependencies = [("common", "../shared")];
+            named(&app, "app", "0001", &dependencies, VERSIONS_LINKED);
+            plan_versions(&app, &[&version])
+        };
+
+        let used = "use shared::api::Point\n\nstruct Line {\n    to: Point\n}\n";
+        let by_path = "struct Line {\n    points: shared::api::Point[max 9]\n}\n";
+        for api in [used, by_path] {
+            let error = plan_with(api).unwrap_err().to_string();
+            let why = "was built against `shared`, which the package no longer has as a dependency";
+            assert!(error.contains(why), "{error}");
+            assert!(error.contains("dependencies = \"inline\""), "{error}");
+        }
+        // A type of its own that's called like the dependency isn't the
+        // dependency.
+        let unused = "struct shared {\n    x: u32\n}\n\nstruct Line {\n    to: shared\n}\n";
+        assert_eq!(plan_with(unused).unwrap().targets.len(), 1);
     }
 
     /// [`per_schema`]'s files and a `hashes` file: the IR hash the code expects

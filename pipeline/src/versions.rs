@@ -68,6 +68,25 @@ impl Version {
             declared_wire,
         }
     }
+
+    /// Whether the version's own schemas name something of its dependency
+    /// `name` that its code would refer to: by a `use`, or by a type's full
+    /// path.
+    pub fn uses(&self, name: &str) -> bool {
+        let names = |path: &str| {
+            path.split_once("::")
+                .is_some_and(|(first, _)| first == name)
+        };
+        self.schemas
+            .iter()
+            .filter(|(namespace, _)| self.provenance.get(namespace) == Some(&Provenance::Own))
+            .flat_map(|(_, units)| units)
+            .any(|unit| {
+                let mut found = matches!(unit, FrozenUnit::Import(import) if names(&import.path));
+                unit.for_each_type(&mut |ty| ty.for_each_name(&mut |path| found |= names(path)));
+                found
+            })
+    }
 }
 
 /// Where a generated version's facts come from.
