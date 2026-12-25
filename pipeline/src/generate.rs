@@ -1380,6 +1380,7 @@ mod tests {
         registry.register(Generator {
             language: "rust",
             ext: "rs",
+            version: "0.1.0",
             generate,
             support: &[],
             docs: &[],

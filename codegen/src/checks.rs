@@ -412,6 +412,7 @@ mod tests {
             generator: Generator {
                 language: "toy",
                 ext: "toy",
+                version: "0.1.0",
                 generate,
                 support: table,
                 versions: Versions {

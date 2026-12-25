@@ -74,6 +74,8 @@ pub struct Generator {
     pub language: &'static str,
     /// The source file extension: `rs`, `ts`.
     pub ext: &'static str,
+    /// Its own version, not the language's: `env!("CARGO_PKG_VERSION")`.
+    pub version: &'static str,
     pub generate: GeneratorFn,
     pub support: features::SupportTable,
     pub versions: Versions,
@@ -299,6 +301,7 @@ mod tests {
         Generator {
             language,
             ext,
+            version: "0.1.0",
             generate: noop,
             support: &[],
             docs: &[],
