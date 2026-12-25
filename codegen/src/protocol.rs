@@ -290,6 +290,14 @@ pub struct LinkedPackage {
     /// reach (cli#190). `None` from a sender that predates the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    /// The IR hash of each of its own schemas, by the schema's namespace in it
+    /// (`geo`, not `shared::geo`), as its own compile froze them: what its
+    /// package states of itself. What the request's schemas hash to can
+    /// differ, as they name the dependency's own dependencies the way the
+    /// package being generated does ([`crate::linking::Linked::ir_hash`]).
+    /// Empty from a sender that predates the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ir_hashes: BTreeMap<String, u64>,
 }
 
 impl LinkedPackage {
@@ -1197,6 +1205,7 @@ mod tests {
                     package: "localdeps".into(),
                     source: PackageSource::Path("deps/localdeps".into()),
                     alias: None,
+                    ir_hashes: BTreeMap::from([("geo".into(), u64::MAX)]),
                 },
             )]),
         }

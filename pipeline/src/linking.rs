@@ -19,19 +19,22 @@ use comline_codegen::config::{
     self, ComlineToml, DependencySource, Overrides, ResolvedTarget, VersionSpec,
 };
 use comline_codegen::fingerprint::{Record, RECORD_FILE};
-use comline_codegen::{linking, protocol, request, targets};
+use comline_codegen::{protocol, request, targets};
 use comline_codegen::{LinkedPackage, Mode, PackageSource};
+use comline_core::package::build::cas::objects::Commit;
+use comline_core::package::build::cas::ObjectStore;
 use comline_core::package::config::dependency::DependencyConfig;
 use comline_core::package::config::ir::context::ProjectContext;
 use comline_core::package::deps::{self, ResolvedDependency};
 use comline_core::schema::ir::frozen::schema_ir_hash;
-use comline_core::schema::ir::frozen::unit::{schema_namespace, FrozenUnit};
+use comline_core::schema::ir::frozen::unit::schema_namespace;
 use comline_core::schema::ir::provenance::Provenance;
 use miette::{miette, IntoDiagnostic, Result, WrapErr};
 
 use crate::error::core_err;
 use crate::history;
 use crate::dependency_config::{Configuration, Configurations};
+use crate::versions::Version;
 
 /// The directory a package's linked dependencies' crates are generated into,
 /// beside its own output: `<crate>/deps/<package>/`.
@@ -225,6 +228,12 @@ pub fn plan_links(
 
     let mut links = Links::default();
     for (name, dependency) in declared.into_iter().collect::<BTreeMap<_, _>>() {
+        let linked = |package: String, source: PackageSource| LinkedPackage {
+            package,
+            source,
+            alias: None,
+            ir_hashes: dependency_schemas(context, &name),
+        };
         let named = configurations.names(&name);
         if let Some(package) = t.dependency_packages.get(&name).filter(|_| !named) {
             let source = match &package.source {
@@ -237,14 +246,8 @@ pub fn plan_links(
                 },
             };
             let package = package.package.clone().unwrap_or_else(|| name.clone());
-            links.linked.insert(
-                name,
-                LinkedPackage {
-                    package,
-                    source,
-                    alias: None,
-                },
-            );
+            let package = linked(package, source);
+            links.linked.insert(name, package);
             continue;
         }
 
@@ -276,14 +279,9 @@ pub fn plan_links(
                 Ok(Some(target)) => {
                     check_own_links(context, t, &name, &resolved, &target, configurations)?;
                     let root = plain(&absolute(&target.lib_root())?);
-                    links.linked.insert(
-                        name.clone(),
-                        LinkedPackage {
-                            package: target.package_name.clone().unwrap_or(package),
-                            source: PackageSource::Path(relative(from, &root)),
-                            alias: None,
-                        },
-                    );
+                    let package = target.package_name.clone().unwrap_or(package);
+                    let source = PackageSource::Path(relative(from, &root));
+                    links.linked.insert(name.clone(), linked(package, source));
                     let dir = plain(&absolute(&resolved.resolved_path)?);
                     links.dirs.insert(name.clone(), (dir.clone(), config.clone()));
                     links.own.push(OwnOutput {
@@ -306,14 +304,9 @@ pub fn plan_links(
         }
 
         let source = PackageSource::Path(relative(from, &dir.join(&package)));
-        links.linked.insert(
-            name.clone(),
-            LinkedPackage {
-                package: package.clone(),
-                source,
-                alias: None,
-            },
-        );
+        links
+            .linked
+            .insert(name.clone(), linked(package.clone(), source));
         links.dirs.insert(
             name.clone(),
             (plain(&absolute(&resolved.resolved_path)?), config.clone()),
@@ -467,8 +460,9 @@ fn ambiguous_own_target(
 
 /// The record of `own`'s crate, when it's current: it was generated, no file
 /// has been edited since, and the IR hash of each of its schemas is that of
-/// the dependency's schemas as `context` (the package's compile) has them.
-/// Otherwise why not, worded to follow "the crate at `<root>`".
+/// the dependency as it was compiled for `context`, the package's compile
+/// ([`dependency_schemas`]). Otherwise why not, worded to follow "the crate
+/// at `<root>`".
 pub fn check_own_output(
     own: &OwnOutput,
     context: &ProjectContext,
@@ -488,28 +482,7 @@ pub fn check_own_output(
         ));
     }
 
-    let prefix = format!("{}::", own.name);
-    let current: BTreeMap<String, u64> = context
-        .schema_contexts
-        .iter()
-        .filter_map(|schema| {
-            let schema = schema.borrow();
-            let Provenance::Dependency(dependency) = &schema.provenance else {
-                return None;
-            };
-            if *dependency != own.name {
-                return None;
-            }
-            let namespace = schema.namespace_joined();
-            let inner = namespace
-                .strip_prefix(&prefix)
-                .unwrap_or(&namespace)
-                .to_string();
-            let units = schema.frozen_schema.borrow().clone()?;
-            Some((inner.clone(), linking::linked_ir_hash(&units, &inner)))
-        })
-        .collect();
-    let changed = record.out_of_date(&current);
+    let changed = record.out_of_date(&dependency_schemas(context, &own.name));
     if !changed.is_empty() {
         return Err(format!(
             "is out of date: its schemas {} changed since it was generated",
@@ -519,30 +492,54 @@ pub fn check_own_output(
     Ok(record)
 }
 
-/// The schemas of the dependency `name` among `schemas`, a version's, by
-/// their namespace in the dependency's own package (`geo`, not
-/// `shared::geo`): each one's IR hash as the dependency's own build has it.
-/// What a version's copy of the dependency is compared by.
-pub fn dependency_schemas(
-    schemas: &[(String, Vec<FrozenUnit>)],
-    provenance: &BTreeMap<String, protocol::Provenance>,
-    name: &str,
-) -> BTreeMap<String, u64> {
-    let prefix = format!("{name}::");
-    schemas
+/// The dependency `name`'s own schemas, by their namespace in its own package
+/// (`geo`, not `shared::geo`): each one's IR hash, as the dependency was
+/// compiled for `context`, the package's compile. It's the one its own build
+/// has and its crate states.
+///
+/// Not worked out from the schemas `context` itself has of the dependency:
+/// those name the packages it depends on as this package does, where the
+/// dependency can call them something else (core#345).
+pub fn dependency_schemas(context: &ProjectContext, name: &str) -> BTreeMap<String, u64> {
+    let dependency = context.dependencies.iter().find(|d| d.name == name);
+    dependency
         .iter()
-        .filter(|(namespace, _)| {
-            matches!(provenance.get(namespace), Some(protocol::Provenance::Dependency(d)) if d == name)
-        })
-        .map(|(namespace, units)| {
-            let inner = namespace.strip_prefix(&prefix).unwrap_or(namespace);
-            (inner.to_string(), linking::linked_ir_hash(units, inner))
+        .flat_map(|dependency| &dependency.context.schema_contexts)
+        .filter_map(|schema| {
+            let schema = schema.borrow();
+            let units = schema.frozen_schema.borrow();
+            let own = matches!(schema.provenance, Provenance::Own);
+            let hash = schema_ir_hash(units.as_ref().filter(|_| own)?);
+            Some((schema.namespace_joined(), hash))
         })
         .collect()
 }
 
+/// [`dependency_schemas`] of the dependency `name` that `version` was built
+/// with, as `commit`, its build, stored them.
+pub fn built_dependency_schemas(
+    store: &ObjectStore,
+    commit: &Commit,
+    version: &Version,
+    name: &str,
+) -> Result<BTreeMap<String, u64>> {
+    // The packages it depends on are stored with it. Its own schemas are the
+    // ones the version has under its name.
+    let dependency = protocol::Provenance::Dependency(name.to_string());
+    let own = |namespace: &str| {
+        version.provenance.get(&format!("{name}::{namespace}")) == Some(&dependency)
+    };
+    Ok(history::load_dependency(store, commit, name)?
+        .iter()
+        .filter_map(|units| {
+            let namespace = schema_namespace(units).filter(|namespace| own(namespace))?;
+            Some((namespace.to_string(), schema_ir_hash(units)))
+        })
+        .collect())
+}
+
 /// The newest build in the history of the package at `dir` whose own
-/// schemas are `schemas` ([`dependency_schemas`]), by its commit hash.
+/// schemas are `schemas` ([`built_dependency_schemas`]), by its commit hash.
 /// `None` when no build has them, or the package has no history.
 pub fn matching_build(dir: &Path, schemas: &BTreeMap<String, u64>) -> Result<Option<String>> {
     let Ok(chain) = history::load(dir) else {
