@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use comline_codegen::config::{self, Overrides, VersionSpec};
+use comline_codegen::described;
 use comline_codegen::docs::{self, Topic};
 use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
@@ -19,6 +20,7 @@ use comline_codegen::protocol::{
 };
 use comline_codegen::request::{self, Unmapped};
 use comline_codegen::targets::{self, TargetError};
+use comline_codegen::versions::LangVersion;
 use comline_codegen::{
     checks, features, GenerateRequest, LinkedPackage, Mode, PackageSource, Registry, Resolved,
     Unresolved,
@@ -369,7 +371,7 @@ fn refuse_missing_imports(request: &GenerateRequest, language: &str) -> Result<(
 
 /// Which generator a target runs.
 enum Source {
-    Builtin(Resolved),
+    Builtin,
     External {
         path: PathBuf,
         timeout: Duration,
@@ -495,7 +497,8 @@ fn generate_into(
             host.event(Event::Warning(ignored));
         }
 
-        let (source, ext, connections_doc) = match &t.generator {
+        // The generator by its tables, and how it runs.
+        let (resolved, source) = match &t.generator {
             Some(path) => {
                 let described = host.describe(path, t.timeout)?;
                 let info = protocol::select(
@@ -513,16 +516,15 @@ fn generate_into(
                     return Err(miette!("target `{}`: {below}", t.language));
                 }
 
-                let ext = info.ext.clone();
-
-                // The page the generator itself names for its connections.
-                let connections_doc = info.doc(Topic::Connections).map(str::to_owned);
+                let generator = described::generator(info)
+                    .map_err(|e| miette!("generator `{}`: {e}", described.name))?;
+                let version = LangVersion::parse(&t.lang_version).expect("`select` parsed it");
                 let source = Source::External {
                     path: path.clone(),
                     timeout: t.timeout,
                     name: described.name,
                 };
-                (source, ext, connections_doc)
+                (Resolved { generator, version }, source)
             }
             None => {
                 // Reached for every language the congregation declares, not only
@@ -550,19 +552,23 @@ fn generate_into(
                     }
                     Err(e) => return Err(miette!("target `{}`: {e}", t.language)),
                 };
-                if let Some(diagnostic) = targets::unverified(&t.language, &resolved) {
-                    match with_settings(&context, diagnostic) {
-                        Ok(Some(warning)) => host.event(Event::Warning(warning)),
-                        Ok(None) => {}
-                        Err(error) => return Err(miette!("target `{}`: {error}", t.language)),
-                    }
-                }
-                let ext = resolved.generator.ext.to_string();
-                let connections_doc =
-                    docs::link(resolved.generator.docs, Topic::Connections).map(str::to_owned);
-                (Source::Builtin(resolved), ext, connections_doc)
+                (resolved, Source::Builtin)
             }
         };
+        if let Some(diagnostic) = targets::unverified(&t.language, &resolved) {
+            match with_settings(&context, diagnostic) {
+                Ok(Some(warning)) => host.event(Event::Warning(warning)),
+                Ok(None) => {}
+                Err(error) => return Err(miette!("target `{}`: {error}", t.language)),
+            }
+        }
+        let who = match &source {
+            Source::Builtin => format!("`{}` generator", t.language),
+            Source::External { name, .. } => format!("generator `{name}`"),
+        };
+        let ext = resolved.generator.ext;
+        // The page the generator itself names for its connections.
+        let connections_doc = docs::link(resolved.generator.docs, Topic::Connections);
 
         let live = WorkingTree {
             schemas: &live_schemas,
@@ -768,17 +774,18 @@ fn generate_into(
             let mut request = match request::request(&package, t, version_linked) {
                 Ok(request) => request,
                 Err(Unmapped { request, error }) => {
-                    // A built-in generator's support table is what says why it
+                    // The generator's support table is what says why it
                     // can't take this package (TypeScript has no MessagePack
                     // codec, and a tracking link for it); a wire profile it has
                     // no mapping for is that same fact, so the table's refusal
                     // comes first, worded as the generator's own.
-                    if let Source::Builtin(resolved) = &source {
+                    // An external one may describe itself without a table.
+                    if !resolved.generator.support.is_empty() {
                         let options = features::Options::of(&request);
                         if let Some(refusal) =
-                            targets::unsupported(&t.language, resolved, &request.schemas, &options)
+                            targets::unsupported(&t.language, &resolved, &request.schemas, &options)
                         {
-                            return Err(miette!("`{}` generator: {refusal}", t.language));
+                            return Err(miette!("{who}: {refusal}"));
                         }
                     }
                     return Err(miette!("target `{}`: {error}", t.language));
@@ -796,14 +803,9 @@ fn generate_into(
             }
             refuse_missing_imports(&request, &t.language)?;
             // What there is to know about this target before it generates:
-            // what its generator ignores (a built-in one's table is the only
-            // one known here), an `async` that does nothing, and the
+            // what its generator ignores, an `async` that does nothing, and the
             // package's connection.
-            let resolved = match &source {
-                Source::Builtin(resolved) => Some(resolved),
-                Source::External { .. } => None,
-            };
-            for diagnostic in checks::generation(&request, resolved, connections_doc.as_deref()) {
+            for diagnostic in checks::generation(&request, Some(&resolved), connections_doc) {
                 report(host, &t.language, &diagnostic)?;
             }
             // Whether this version links `link`: its copy, or the working
@@ -835,23 +837,13 @@ fn generate_into(
                 .collect();
             // Both kinds answer the same protocol request, and either
             // response is checked whole - every path, the total size.
-            let (who, response) = match &source {
-                Source::Builtin(_) => {
+            let response = match &source {
+                Source::Builtin => {
                     let bytes = protocol::encode(&Request::generate(request))
                         .map_err(|e| miette!("{e}"))?;
-                    (
-                        format!("`{}` generator", t.language),
-                        protocol::respond(registry, &bytes),
-                    )
+                    protocol::respond(registry, &bytes)
                 }
-                Source::External {
-                    path,
-                    timeout,
-                    name,
-                } => {
-                    let response = host.generate(path, *timeout, request)?;
-                    (format!("generator `{name}`"), response)
-                }
+                Source::External { path, timeout, .. } => host.generate(path, *timeout, request)?,
             };
             let Generated {
                 files,
@@ -881,7 +873,7 @@ fn generate_into(
                             .to_string_lossy()
                             .into_owned();
                         let dest =
-                            t.dest_for(&namespace, &ext, &spec_version, &gv.package_version)?;
+                            t.dest_for(&namespace, ext, &spec_version, &gv.package_version)?;
                         Ok(PlannedFile {
                             dest,
                             path: f.path,
@@ -1401,14 +1393,17 @@ mod tests {
     struct Recorder {
         events: Vec<String>,
         generated: Vec<PathBuf>,
+        /// What the external generator says of itself, if not what
+        /// [`registry`]'s does.
+        description: Option<Description>,
     }
 
     impl Host for Recorder {
         fn describe(&mut self, path: &Path, _: Duration) -> Result<Described> {
-            let registry = registry(per_schema);
+            let usual = || protocol::describe(&registry(per_schema));
             Ok(Described {
                 name: path.file_name().unwrap().to_string_lossy().into_owned(),
-                description: protocol::describe(&registry),
+                description: self.description.clone().unwrap_or_else(usual),
             })
         }
 
@@ -1518,6 +1513,60 @@ mod tests {
             "{:?}",
             host.events
         );
+    }
+
+    /// Its description is read for the same warnings a built-in one's tables
+    /// give.
+    #[test]
+    fn an_external_generator_is_checked_by_its_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package(
+            &app,
+            "[[generate.target]]\nlanguage = \"rust\"\ngenerator = \"gen\"\n",
+        );
+        let generate = |change: fn(&mut protocol::LanguageInfo)| {
+            let mut description = protocol::describe(&registry(per_schema));
+            change(&mut description.languages[0]);
+            let mut host = Recorder {
+                description: Some(description),
+                ..Default::default()
+            };
+            let located = Located::find(&app).unwrap();
+            let done = generate_package(located, &Overrides::default(), &Registry::new(), &mut host);
+            (done.map(|_| ()).map_err(|e| e.to_string()), host.events)
+        };
+        let warned = |events: &[String], text: &str| {
+            events
+                .iter()
+                .any(|e| e.starts_with("warning") && e.contains(text))
+        };
+
+        let (done, events) = generate(|_| {});
+        assert_eq!(done, Ok(()));
+        assert!(!warned(&events, "has verified"), "{events:?}");
+
+        let (done, events) = generate(|info| {
+            info.versions.verified_up_to = "1.70.0".into();
+            info.versions.forward_compatible = false;
+            info.support = features::Feature::ALL
+                .iter()
+                .map(|f| protocol::SupportInfo {
+                    feature: f.id().into(),
+                    state: "ignored".into(),
+                    note: Some("does nothing here".into()),
+                    tracking: None,
+                    since: None,
+                })
+                .collect();
+        });
+        assert_eq!(done, Ok(()));
+        assert!(warned(&events, "past what the rust generator has verified"), "{events:?}");
+        assert!(warned(&events, "does nothing here"), "{events:?}");
+
+        let (done, _) = generate(|info| info.versions.verified_up_to = "new".into());
+        let refused = done.unwrap_err();
+        assert!(refused.contains("generator `gen`: its description"), "{refused}");
     }
 
     #[test]
