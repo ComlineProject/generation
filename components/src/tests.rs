@@ -545,3 +545,73 @@ fn the_store_is_in_the_data_directory_unless_it_is_moved() {
     assert_eq!(root(&[home, (COMPONENTS_ENV, "/it")]), expected("/it"));
     assert_eq!(root(&[(COMPONENTS_ENV, "")]), None);
 }
+
+#[test]
+fn a_linked_build_takes_the_place_of_the_installed_ones() {
+    let (dir, store) = store();
+    let name: Name = "acme/rust".parse().unwrap();
+    let file = dir.path().join("gen.wasm");
+    let link = |version: &str| {
+        let wasm = fs::read(&file).unwrap();
+        let described = description(vec![language("rust", version)]);
+        store.link(name.clone(), &file, &wasm, described).unwrap()
+    };
+    fs::write(&file, b"build one").unwrap();
+    assert!(!store.unlink(&name).unwrap());
+    let linked = link("0.3.0");
+    assert_eq!(linked.linked.as_ref(), Some(&file));
+    assert_eq!(store.list().components, [linked]);
+
+    // The newer version is installed beside it all the same.
+    for version in ["0.3.0", "0.9.0"] {
+        store
+            .install(new("acme/rust", version, version.as_bytes()))
+            .unwrap();
+    }
+    assert_eq!(
+        names(&store.list()),
+        ["acme/rust 0.3.0", "acme/rust 0.9.0", "acme/rust 0.3.0"]
+    );
+    let newer = Version::new(0, 9, 0);
+    for version in [None, Some(&newer)] {
+        assert!(store.find(&name, version).unwrap().linked.is_some());
+    }
+    let default = store.default_generator("rust", None).unwrap().unwrap();
+    assert!(default.linked.is_some());
+
+    // It's what was built last, and there's still one link.
+    fs::write(&file, b"build two").unwrap();
+    assert_eq!(default.wasm().unwrap(), b"build two");
+    link("0.4.0");
+    let (registry, problems) = store.generators(&Registry::new());
+    assert!(problems.is_empty(), "{problems:?}");
+    assert_eq!(registry.generators().next().unwrap().version, "0.4.0");
+    assert!(matches!(store.remove(&default), Err(Error::Linked { .. })));
+
+    fs::remove_file(&file).unwrap();
+    assert!(default.wasm().is_err());
+    assert!(store.unlink(&name).unwrap());
+    let found = store.find(&name, None).unwrap();
+    assert_eq!((found.linked, found.manifest.version), (None, newer));
+    assert_eq!(on_disk(&store), 2);
+}
+
+#[test]
+fn a_shared_directorys_links_are_not_followed() {
+    let (dir, theirs) = store();
+    let file = dir.path().join("gen.wasm");
+    let described = description(vec![language("rust", "0.1.0")]);
+    theirs
+        .link("acme/rust".parse().unwrap(), &file, b"x", described)
+        .unwrap();
+    let mine = Store::at(dir.path().join("mine")).with_shared(theirs.root());
+    assert!(mine.list().components.is_empty());
+
+    // One under another component's file name isn't, either.
+    let link = theirs.root().join("link-acme.rust.json");
+    fs::rename(link, theirs.root().join("link-acme.go.json")).unwrap();
+    assert!(matches!(
+        theirs.list().problems[..],
+        [Error::Manifest { .. }]
+    ));
+}

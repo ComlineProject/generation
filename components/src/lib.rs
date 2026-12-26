@@ -11,10 +11,12 @@
 //! <root>/<blake3 of the .wasm>/component.json   the manifest
 //!                              component.wasm   the component
 //!                              symbols.wasm     its debug symbols, if installed
+//! <root>/link-<owner>.<name>.json                a linked build, and where it is
 //! ```
 //!
 //! A component's directory appears whole or not at all, and what's read from it
-//! is checked against its hash every time.
+//! is checked against its hash every time. A [linked](Store::link) build is the
+//! exception: it stays where it's built, and is whatever was built last.
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -25,6 +27,7 @@ use comline_codegen::described;
 use comline_codegen::protocol::{check_description, Description};
 use comline_codegen::{Generator, Registry};
 use semver::Version;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 mod digest;
@@ -44,6 +47,8 @@ pub const MANIFEST_FORMAT: u32 = 1;
 const MANIFEST: &str = "component.json";
 const COMPONENT: &str = "component.wasm";
 const SYMBOLS: &str = "symbols.wasm";
+/// What a link's file is called before the component's name.
+const LINK: &str = "link-";
 
 /// Where the store is: `COMLINE_COMPONENTS` when it's set, else
 /// `comline/components` in the platform's data directory: `$XDG_DATA_HOME` (or
@@ -127,10 +132,22 @@ pub struct New<'a> {
     pub repository: Option<String>,
 }
 
+/// A link, as its file has it.
+#[derive(Serialize, Deserialize)]
+struct Link {
+    #[serde(flatten)]
+    manifest: Manifest,
+    /// The `.wasm`, by its absolute path.
+    file: PathBuf,
+}
+
 /// An installed component.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Installed {
+    /// For a linked build, of the file it was when it last described itself.
     pub manifest: Manifest,
+    /// Where a [linked](Store::link) build is. None for one in the store.
+    pub linked: Option<PathBuf>,
     /// Whether it's in a [shared](Store::with_shared) directory, which this
     /// store never changes.
     pub shared: bool,
@@ -140,7 +157,7 @@ pub struct Installed {
 /// What [`Store::list`] found.
 #[derive(Debug, Default)]
 pub struct Listing {
-    /// By name, the newest version of each first.
+    /// By name: a linked build, then the newest version first.
     pub components: Vec<Installed>,
     /// Entries that couldn't be read. The others are still usable.
     pub problems: Vec<Error>,
@@ -186,6 +203,8 @@ pub enum Error {
     },
     #[error("`{name}` {version} is in a shared directory, which can't be changed from here")]
     Shared { name: Name, version: Version },
+    #[error("`{name}` is a linked build, which isn't in the store")]
+    Linked { name: Name },
     #[error("several installed components offer `{what}`: {}", listed(names))]
     Ambiguous { what: String, names: Vec<Name> },
 }
@@ -224,9 +243,47 @@ impl Store {
         &self.root
     }
 
-    /// Every installed component. It reads manifests only: a `.wasm` is checked
-    /// when it's [read](Installed::wasm).
+    /// Every installed component and linked build. It reads manifests only: a
+    /// `.wasm` is checked when it's [read](Installed::wasm).
     pub fn list(&self) -> Listing {
+        let mut listing = self.installed();
+        // Those of a shared directory aren't this user's builds.
+        match links(&self.root) {
+            Ok(files) => {
+                for file in files {
+                    match load_link(&file) {
+                        Ok(link) => listing.components.push(link),
+                        Err(e) => listing.problems.push(e),
+                    }
+                }
+            }
+            Err(e) => listing.problems.push(e),
+        }
+        listing.components.sort_by(|a, b| {
+            let (a_name, b_name) = (&a.manifest.name, &b.manifest.name);
+            a_name
+                .cmp(b_name)
+                .then_with(|| b.linked.is_some().cmp(&a.linked.is_some()))
+        });
+        listing
+    }
+
+    /// What there is to choose from: a linked build takes the place of every
+    /// installed version of the same component.
+    fn choices(&self) -> Listing {
+        let mut listing = self.list();
+        let components = &mut listing.components;
+        let linked: Vec<Name> = components
+            .iter()
+            .filter(|c| c.linked.is_some())
+            .map(|c| c.manifest.name.clone())
+            .collect();
+        components.retain(|c| c.linked.is_some() || !linked.contains(&c.manifest.name));
+        listing
+    }
+
+    /// The components in the store, without the linked ones.
+    fn installed(&self) -> Listing {
         let mut listing = Listing::default();
         let own = std::iter::once((&self.root, false));
         for (root, shared) in own.chain(self.shared.iter().map(|dir| (dir, true))) {
@@ -279,7 +336,7 @@ impl Store {
             repository: new.repository,
             description: new.description,
         };
-        for found in self.list().components {
+        for found in self.installed().components {
             let old = &found.manifest;
             if old.hash == manifest.hash {
                 if old.name != manifest.name {
@@ -336,6 +393,51 @@ impl Store {
         load(&dir, false)
     }
 
+    /// Links `name` to the build at `file`: it's used from there, as whatever it is
+    /// then, in place of any installed version. For whoever builds a component
+    /// and runs it from its build directory. Linking it again replaces the link;
+    /// that's also how a new `description` is saved once the file has changed.
+    pub fn link(
+        &self,
+        name: Name,
+        file: &Path,
+        wasm: &[u8],
+        description: Description,
+    ) -> Result<Installed> {
+        let (kind, version) = identify(&name, &description)?;
+        let file = std::path::absolute(file).map_err(io_error("find", file))?;
+        let link = Link {
+            manifest: Manifest {
+                manifest: MANIFEST_FORMAT,
+                kind,
+                name,
+                version,
+                hash: Digest::of(wasm),
+                symbols: None,
+                source: None,
+                repository: None,
+                description,
+            },
+            file,
+        };
+        fs::create_dir_all(&self.root).map_err(io_error("create", &self.root))?;
+        // In the root itself, whose time then changes: that's what tells a
+        // reader to look again.
+        let path = link_file(&link.manifest.name);
+        write(&self.root, &path, &encode(&link))?;
+        load_link(&self.root.join(path))
+    }
+
+    /// Removes the link to `name`. Whether there was one. The build stays.
+    pub fn unlink(&self, name: &Name) -> Result<bool> {
+        let path = self.root.join(link_file(name));
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error("remove", &path)(e)),
+        }
+    }
+
     /// Adds a component's debug symbols: the same build, before it was stripped.
     /// They have to be the ones its release states, or, when it states none, to
     /// have the component's build id.
@@ -379,11 +481,13 @@ impl Store {
 
     /// The component `name`: exactly `version`, or else the newest that this
     /// tool can talk to. When there's none, the newest, whose use then says why
-    /// it can't. `None` when it isn't installed.
+    /// it can't. `None` when it isn't installed. A linked build is the one,
+    /// whichever version is asked for.
     pub fn find(&self, name: &Name, version: Option<&Version>) -> Option<Installed> {
-        let mut found = self.list().components;
+        let mut found = self.choices().components;
         found.retain(|c| {
-            c.manifest.name == *name && version.is_none_or(|v| c.manifest.version == *v)
+            let this = version.is_none_or(|v| c.manifest.version == *v);
+            c.manifest.name == *name && (c.linked.is_some() || this)
         });
         newest(found)
     }
@@ -429,7 +533,7 @@ impl Store {
         let Listing {
             components,
             mut problems,
-        } = self.list();
+        } = self.choices();
         let mut registry = Registry::new();
         builtin
             .renderers()
@@ -471,7 +575,7 @@ impl Store {
         builtin: Option<&Version>,
         offers: impl Fn(&Installed) -> bool,
     ) -> Result<Option<Installed>> {
-        let mut offering = self.list().components;
+        let mut offering = self.choices().components;
         offering.retain(|c| offers(c));
         let official = |c: &Installed| c.manifest.name.is_official();
         if builtin.is_some() || offering.iter().any(official) {
@@ -507,8 +611,12 @@ impl Store {
 }
 
 impl Installed {
-    /// The component, once it's checked against its hash.
+    /// The component, once it's checked against its hash. A linked build is read
+    /// as it is.
     pub fn wasm(&self) -> Result<Vec<u8>> {
+        if let Some(file) = &self.linked {
+            return fs::read(file).map_err(io_error("read", file));
+        }
         read_checked(&self.dir.join(COMPONENT), &self.manifest.hash)
     }
 
@@ -526,6 +634,7 @@ impl Installed {
         self.manifest.symbols.is_some() && self.dir.join(SYMBOLS).is_file()
     }
 
+    /// Its directory in the store, or the store's own for a linked build.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -631,6 +740,11 @@ fn unique() -> String {
 }
 
 fn own(component: &Installed) -> Result<()> {
+    if component.linked.is_some() {
+        return Err(Error::Linked {
+            name: component.manifest.name.clone(),
+        });
+    }
     if component.shared {
         return Err(Error::Shared {
             name: component.manifest.name.clone(),
@@ -640,8 +754,27 @@ fn own(component: &Installed) -> Result<()> {
     Ok(())
 }
 
-/// The component directories in `root`. One that doesn't exist has none.
+/// The component directories in `root`. Anything else isn't the store's: a file a
+/// system leaves, or what an interrupted install did.
 fn entries(root: &Path) -> Result<Vec<PathBuf>> {
+    matching(root, |name| Digest::from_hex(name).is_some())
+}
+
+/// The links in `root`.
+fn links(root: &Path) -> Result<Vec<PathBuf>> {
+    matching(root, |name| {
+        name.starts_with(LINK) && name.ends_with(".json")
+    })
+}
+
+fn link_file(name: &Name) -> String {
+    // A name has one `/`, and no `.`.
+    format!("{LINK}{}.json", name.as_str().replace('/', "."))
+}
+
+/// What's in `root` under a name that `is` one. A `root` that doesn't exist has
+/// nothing.
+fn matching(root: &Path, is: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
     let read = match fs::read_dir(root) {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -652,9 +785,7 @@ fn entries(root: &Path) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
     for entry in read {
         let entry = entry.map_err(io_error("read", root))?;
-        // Anything else isn't the store's: a file a system leaves, or what an
-        // interrupted install did.
-        if Digest::from_hex(&entry.file_name().to_string_lossy()).is_some() {
+        if is(&entry.file_name().to_string_lossy()) {
             dirs.push(entry.path());
         }
     }
@@ -664,9 +795,42 @@ fn entries(root: &Path) -> Result<Vec<PathBuf>> {
 
 fn load(dir: &Path, shared: bool) -> Result<Installed> {
     let path = dir.join(MANIFEST);
-    let bytes = fs::read(&path).map_err(io_error("read", &path))?;
+    let manifest: Manifest = parse(&path)?;
+    if dir.file_name() != Some(manifest.hash.hex().as_ref()) {
+        return Err(Error::Manifest {
+            path,
+            why: format!("it's for {}, which isn't this directory", manifest.hash),
+        });
+    }
+    Ok(Installed {
+        manifest,
+        linked: None,
+        shared,
+        dir: dir.to_path_buf(),
+    })
+}
+
+fn load_link(path: &Path) -> Result<Installed> {
+    let Link { manifest, file } = parse(path)?;
+    if path.file_name() != Some(link_file(&manifest.name).as_ref()) {
+        return Err(Error::Manifest {
+            path: path.to_path_buf(),
+            why: format!("it's for `{}`, which isn't this file", manifest.name),
+        });
+    }
+    Ok(Installed {
+        manifest,
+        linked: Some(file),
+        shared: false,
+        dir: path.parent().unwrap_or(Path::new("")).to_path_buf(),
+    })
+}
+
+/// A manifest, or a link, which is one with more in it.
+fn parse<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = fs::read(path).map_err(io_error("read", path))?;
     let bad = |why: String| Error::Manifest {
-        path: path.clone(),
+        path: path.to_path_buf(),
         why,
     };
     // The format first: a newer manifest may have none of the rest.
@@ -677,25 +841,14 @@ fn load(dir: &Path, shared: bool) -> Result<Installed> {
     let format: Format = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
     if format.manifest > MANIFEST_FORMAT {
         return Err(Error::NewerManifest {
-            path,
+            path: path.to_path_buf(),
             found: format.manifest,
         });
     }
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))?;
-    if dir.file_name() != Some(manifest.hash.hex().as_ref()) {
-        return Err(bad(format!(
-            "it's for {}, which isn't this directory",
-            manifest.hash
-        )));
-    }
-    Ok(Installed {
-        manifest,
-        shared,
-        dir: dir.to_path_buf(),
-    })
+    serde_json::from_slice(&bytes).map_err(|e| bad(e.to_string()))
 }
 
-fn encode(manifest: &Manifest) -> Vec<u8> {
+fn encode(manifest: &impl Serialize) -> Vec<u8> {
     let mut text = serde_json::to_vec_pretty(manifest).expect("a manifest is plain data");
     text.push(b'\n');
     text
