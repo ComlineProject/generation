@@ -20,7 +20,7 @@ use comline_codegen::protocol::{
 };
 use comline_codegen::program::Program;
 use comline_codegen::request::{self, Unmapped};
-use comline_codegen::targets::{self, TargetError};
+use comline_codegen::targets::{self, Proven, TargetError};
 use comline_codegen::versions::LangVersion;
 use comline_codegen::{
     checks, features, GenerateRequest, LinkedPackage, Mode, PackageSource, Registry, Resolved,
@@ -31,6 +31,7 @@ use comline_core::package::build;
 use comline_core::package::build::cas::storage::Hash;
 use comline_core::package::config::dependency::DependencyConfig;
 use comline_core::package::config::ir::context::ProjectContext;
+use comline_core::package::config::ir::frozen::ProvenGenerator;
 use comline_core::schema::ir::compiler::settings::severity::resolve_diagnostic_overrides;
 use comline_core::schema::ir::frozen::schema_ir_hash;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
@@ -56,6 +57,10 @@ pub struct Described {
     /// What it handles, already checked against this protocol version and
     /// IR format ([`protocol::check_description`]).
     pub description: Description,
+    /// The hash of the file that runs, `blake3:<64 hex digits>`, to tell which
+    /// packages it was proven with. `None` when the host can't say, and then
+    /// nothing is told.
+    pub hash: Option<String>,
 }
 
 /// What [`generate_package`] leaves to its caller.
@@ -83,6 +88,21 @@ pub trait Host {
         builtin: Option<&str>,
     ) -> Result<Option<Program>> {
         let _ = (language, builtin);
+        Ok(None)
+    }
+
+    /// The generator for `language` when its target names none and the packages
+    /// name `proven`, the one they were proven with
+    /// ([`targets::default_generator`]). An error when it should be that one
+    /// and it can't be had: another in its place, unasked, would generate
+    /// something else than on the next machine. `None` leaves it to
+    /// [`Host::default_generator`], as a host does that can't choose.
+    fn proven_generator(
+        &mut self,
+        language: &str,
+        proven: &ProvenGenerator,
+    ) -> Result<Option<Program>> {
+        let _ = (language, proven);
         Ok(None)
     }
 
@@ -122,6 +142,14 @@ impl Host for Muted<'_> {
         self.0.default_generator(language, builtin)
     }
 
+    fn proven_generator(
+        &mut self,
+        language: &str,
+        proven: &ProvenGenerator,
+    ) -> Result<Option<Program>> {
+        self.0.proven_generator(language, proven)
+    }
+
     fn event(&mut self, _: Event) {}
 
     fn quiet(&self) -> bool {
@@ -142,6 +170,14 @@ pub enum Event {
     Warning(String),
     /// A note: something given up, or worth knowing.
     Note(String),
+    /// `generator` generates `language`, and `packages` were proven with
+    /// another one: what they guarantee doesn't cover what it writes. Once for
+    /// each language and generator.
+    ProvenWithAnother {
+        language: String,
+        generator: String,
+        packages: Vec<Proven>,
+    },
 }
 
 /// Every file a package's generation writes, by target.
@@ -500,7 +536,27 @@ fn generate_into(
     }
     // Set on the target, so the crates of its linked dependencies are
     // generated with the same one.
+    // What the packages of the graph were proven with. A linked dependency
+    // generated here takes the run's generator, which was told already.
+    let is_linked = linking.is_some();
+    let proven = |language: &str| match is_linked {
+        true => vec![],
+        false => {
+            let own = (context.config.name.value.as_str(), config_units.as_slice());
+            let dependencies = &context.dependency_configs;
+            let dependencies = dependencies.iter().map(|(name, units)| (name.as_str(), units.as_slice()));
+            targets::proven(std::iter::once(own).chain(dependencies), language)
+        }
+    };
     for t in &mut resolved_targets {
+        let named = t.generator.is_some();
+        if !named {
+            let default = targets::default_generator(&t.language, &proven(&t.language))
+                .map_err(|e| miette!("{e}"))?;
+            if let Some(default) = default {
+                t.generator = host.proven_generator(&t.language, &default)?;
+            }
+        }
         if t.generator.is_none() {
             // Whichever versions of the language it handles: one it doesn't is
             // refused below, not left to someone else's generator.
@@ -508,12 +564,15 @@ fn generate_into(
             let builtin = builtin.find(|g| g.language == t.language);
             let builtin = builtin.map(|g| g.version);
             t.generator = host.default_generator(&t.language, builtin)?;
-            if let (Some(generator), None) = (&t.generator, &linking) {
-                let language = &t.language;
-                host.event(Event::Note(format!("{language}: installed generator {generator}")));
-            }
+        } else if named {
+            continue;
+        }
+        if let (Some(generator), None) = (&t.generator, &linking) {
+            let language = &t.language;
+            host.event(Event::Note(format!("{language}: installed generator {generator}")));
         }
     }
+    let mut told: Vec<(String, String)> = vec![];
 
     for t in &resolved_targets {
         let mode = t.mode;
@@ -538,6 +597,19 @@ fn generate_into(
         let (resolved, source) = match &t.generator {
             Some(program) => {
                 let described = host.describe(program, t.timeout)?;
+                if let Some(hash) = &described.hash {
+                    let proven = proven(&t.language);
+                    let packages = targets::proven_with_another(&proven, hash);
+                    let once = (t.language.clone(), hash.clone());
+                    if !packages.is_empty() && !told.contains(&once) {
+                        told.push(once);
+                        host.event(Event::ProvenWithAnother {
+                            language: t.language.clone(),
+                            generator: program.to_string(),
+                            packages: packages.into_iter().cloned().collect(),
+                        });
+                    }
+                }
                 let info = protocol::select(
                     &described.name,
                     &described.description,
@@ -1433,6 +1505,12 @@ mod tests {
         generated: Vec<Program>,
         /// What is installed for a language that names none.
         default: Option<Program>,
+        /// What it has of what the packages were proven with.
+        proven: Option<Program>,
+        /// The version of that it was asked for, if it was.
+        asked_for: Vec<String>,
+        /// The hash of whatever runs.
+        hash: Option<String>,
         /// The built-in generators' versions it was asked against.
         asked: Vec<Option<String>>,
         /// What the external generator says of itself, if not what
@@ -1449,6 +1527,7 @@ mod tests {
                     Program::Installed(installed) => installed.name.clone(),
                 },
                 description: self.description.clone().unwrap_or_else(usual),
+                hash: self.hash.clone(),
             })
         }
 
@@ -1469,6 +1548,11 @@ mod tests {
             Ok(self.default.clone())
         }
 
+        fn proven_generator(&mut self, _: &str, it: &ProvenGenerator) -> Result<Option<Program>> {
+            self.asked_for.push(it.version.clone());
+            Ok(self.proven.clone())
+        }
+
         fn event(&mut self, event: Event) {
             self.events.push(match event {
                 Event::Package(dir) => format!("package {}", dir.display()),
@@ -1476,6 +1560,10 @@ mod tests {
                 Event::Compiled => "compiled".into(),
                 Event::Warning(w) => format!("warning {w}"),
                 Event::Note(n) => format!("note {n}"),
+                Event::ProvenWithAnother { language, generator, packages } => {
+                    let packages: Vec<_> = packages.iter().map(|p| p.package.as_str()).collect();
+                    format!("{language} by {generator}, not proven: {}", packages.join(" "))
+                }
             });
         }
     }
@@ -1564,6 +1652,70 @@ mod tests {
             "{:?}",
             host.events
         );
+    }
+
+    /// `config` with Rust proven with `name` `version`, its hash of `digit`s.
+    fn proven_with(config: &str, name: &str, version: &str, digit: &str) -> String {
+        let named = format!(
+            "rust#1.85.0 = {{ generator = {{ name = \"{name}\" version = \"{version}\" hash = \"blake3:{}\" }} }}",
+            digit.repeat(64)
+        );
+        assert!(config.contains("rust#1.85.0 = {}"), "{config}");
+        config.replace("rust#1.85.0 = {}", &named)
+    }
+
+    #[test]
+    fn without_one_named_the_newest_the_packages_were_proven_with_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, shared) = (dir.path().join("app"), dir.path().join("shared"));
+        let installed = |version: &str| {
+            Some(Program::Installed(comline_codegen::program::Installed {
+                name: "comline/rust".into(),
+                version: Some(version.into()),
+            }))
+        };
+        let own = format!("{CONFIG}\ndependencies = {{\n    shared = {{ path = \"../shared\" }}\n}}\n");
+        let run = |comline_toml: &str, host: &mut Recorder| {
+            std::fs::write(app.join(config::FILE_NAME), comline_toml).unwrap();
+            let found = Located::find(&app).unwrap();
+            generate_package(found, &Overrides::default(), &Registry::new(), host)
+        };
+        let unproven = |host: &Recorder| -> Vec<String> {
+            host.events.iter().filter(|e| e.contains("not proven")).cloned().collect()
+        };
+
+        package(&shared, "");
+        package(&app, "");
+        std::fs::write(app.join("config.idp"), proven_with(&own, "comline/rust", "0.9.0", "a")).unwrap();
+        std::fs::write(shared.join("config.idp"), proven_with(CONFIG, "comline/rust", "0.10.0", "b")).unwrap();
+
+        // The newest named, and who else was proven with another.
+        let mut host = Recorder {
+            proven: installed("0.10.0"),
+            default: installed("0.1.0"),
+            hash: Some(format!("blake3:{}", "b".repeat(64))),
+            ..Default::default()
+        };
+        run("", &mut host).unwrap();
+        assert_eq!(host.asked_for, ["0.10.0"]);
+        assert!(host.asked.is_empty(), "the default isn't asked for");
+        assert_eq!(host.generated.first(), installed("0.10.0").as_ref());
+        assert_eq!(unproven(&host), ["rust by comline/rust 0.10.0, not proven: app"]);
+
+        // Named in comline.toml, that one runs, and it's told all the same.
+        let mut host = Recorder { hash: Some("blake3:c".into()), ..Default::default() };
+        run("[[generate.target]]\nlanguage = \"rust\"\ngenerator = { name = \"comline/rust\" }\n", &mut host).unwrap();
+        assert!(host.asked_for.is_empty());
+        assert_eq!(unproven(&host), ["rust by comline/rust, not proven: app shared"]);
+
+        // Different generators: only a consumer's choice settles it.
+        std::fs::write(shared.join("config.idp"), proven_with(CONFIG, "acme/rust", "0.1.0", "b")).unwrap();
+        let mut host = Recorder { proven: installed("0.10.0"), ..Default::default() };
+        let error = run("", &mut host).unwrap_err().to_string();
+        assert!(error.contains("different rust generators"), "{error}");
+        assert!(error.contains("`shared`: acme/rust 0.1.0"), "{error}");
+        assert!(host.generated.is_empty());
+        run("[[generate.target]]\nlanguage = \"rust\"\ngenerator = { name = \"acme/rust\" }\n", &mut host).unwrap();
     }
 
     #[test]
