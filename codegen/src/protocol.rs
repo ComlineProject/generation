@@ -1641,7 +1641,7 @@ mod tests {
         req.target.language = "go".into();
         assert_eq!(
             message(answer(&Request::generate(req))),
-            "this build of comline has no go generator"
+            "there's no go generator"
         );
     }
 }
