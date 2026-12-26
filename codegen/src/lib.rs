@@ -12,6 +12,7 @@ pub mod collisions;
 pub mod config;
 pub mod connections;
 pub mod doc_model;
+pub mod described;
 pub mod docs;
 pub mod wire;
 pub mod facts;

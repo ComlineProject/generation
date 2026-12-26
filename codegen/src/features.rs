@@ -259,6 +259,13 @@ impl State {
             State::Unsupported => "unsupported",
         }
     }
+
+    pub fn from_id(id: &str) -> Option<State> {
+        use State::*;
+        [Supported, Partial, Ignored, Unsupported]
+            .into_iter()
+            .find(|s| s.id() == id)
+    }
 }
 
 /// One generator's support for one feature.
