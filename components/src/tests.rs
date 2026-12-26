@@ -615,3 +615,55 @@ fn a_shared_directorys_links_are_not_followed() {
         [Error::Manifest { .. }]
     ));
 }
+
+#[test]
+fn a_component_is_unsafe_unless_something_says_otherwise() {
+    use crate::trust::{own_repository, Standing, Trusted};
+
+    let (dir, store) = store();
+    let mut trusted = Trusted::default();
+    let from = |repository: Option<String>, name, wasm| {
+        let new = New {
+            repository,
+            ..new(name, "0.1.0", wasm)
+        };
+        store.install(new).unwrap()
+    };
+    let rust: Name = "comline/rust".parse().unwrap();
+    let own = own_repository(&rust);
+    assert_eq!(
+        trusted.standing(&from(own.clone(), "comline/rust", b"own")),
+        Standing::Official
+    );
+    // A name of Comline's own proves nothing, and neither does its repository
+    // under another name.
+    for (repository, name, wasm) in [
+        (None, "comline/typescript", b"a"),
+        (own.clone(), "comline/go", b"b"),
+        (own, "acme/rust", b"c"),
+    ] {
+        assert_eq!(
+            trusted.standing(&from(repository, name, wasm)),
+            Standing::Unsafe,
+            "{name}"
+        );
+    }
+
+    // Exactly this file.
+    let go = from(None, "acme/go", b"go");
+    trusted.components.insert((&go.manifest).into());
+    assert_eq!(trusted.standing(&go), Standing::Trusted);
+    store.remove(&go).unwrap();
+    let other = from(None, "acme/go", b"other");
+    assert_eq!(trusted.standing(&other), Standing::Unsafe);
+
+    // A link counts when the user made it.
+    let name: Name = "me/go".parse().unwrap();
+    let file = dir.path().join("go.wasm");
+    let go = description(vec![language("go", "0.1.0")]);
+    let linked = store.link(name, &file, b"built", go).unwrap();
+    assert_eq!(trusted.standing(&linked), Standing::Unsafe);
+    let place = linked.linked.clone().unwrap();
+    trusted.links.insert("me/go".into(), place);
+    assert_eq!(trusted.standing(&linked), Standing::Linked);
+}
