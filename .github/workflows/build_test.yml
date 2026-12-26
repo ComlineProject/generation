@@ -45,6 +45,8 @@ jobs:
           persist-credentials: false
       - run: cargo build --verbose -p comline-codegen --target wasm32-wasip1
       - run: cargo build --verbose -p comline-codegen --target wasm32-unknown-unknown
+      # The language server's browser build reads components' manifests.
+      - run: cargo build --verbose -p comline-components --target wasm32-unknown-unknown
       # The Markdown renderer as a WASI module, which the CLI can run under
       # wasmtime like a generator.
       - run: cargo build --verbose -p comline-doc-markdown --bin comline-doc-markdown --target wasm32-wasip1
