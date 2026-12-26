@@ -20,6 +20,7 @@ pub mod linking;
 pub mod features;
 pub mod fingerprint;
 pub mod modules;
+pub mod program;
 pub mod naming;
 pub mod protocol;
 pub mod request;

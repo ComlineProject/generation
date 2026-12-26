@@ -314,7 +314,7 @@ fn a_shared_directory_is_read_and_never_changed() {
 fn comlines_own_generator_is_the_default_at_its_newest_usable_version() {
     let (_dir, store) = store();
     let default = || {
-        let found = store.default_for("Rust");
+        let found = store.default_generator("Rust", None);
         found.map(|c| c.map(|c| format!("{} {}", c.manifest.name, c.manifest.version)))
     };
     assert_eq!(default().unwrap(), None);
@@ -335,7 +335,69 @@ fn comlines_own_generator_is_the_default_at_its_newest_usable_version() {
     store.install(new("comline/rust", "0.2.0", b"2")).unwrap();
     assert_eq!(default().unwrap().unwrap(), "comline/rust 0.2.0");
 
-    assert!(store.default_for("cobol").unwrap().is_none());
+    assert!(store.default_generator("cobol", None).unwrap().is_none());
+}
+
+#[test]
+fn a_built_in_generator_gives_way_to_comlines_own_unless_it_is_newer() {
+    let (_dir, store) = store();
+    let version = |v: &str| Version::parse(v).unwrap();
+    let instead_of = |builtin: &str| {
+        let found = store.default_generator("rust", Some(&version(builtin)));
+        found.unwrap().map(|c| c.manifest.version.to_string())
+    };
+    // Someone else's never takes its place, however new.
+    store.install(new("acme/rust", "9.0.0", b"a")).unwrap();
+    assert_eq!(instead_of("0.1.0"), None);
+
+    store.install(new("comline/rust", "0.2.0", b"2")).unwrap();
+    assert_eq!(instead_of("0.1.0").unwrap(), "0.2.0");
+    assert_eq!(instead_of("0.2.0+built-in").unwrap(), "0.2.0");
+    assert_eq!(instead_of("0.2.1"), None);
+
+    // One this tool can't talk to leaves the built-in one in place.
+    store.remove(&store.list().components[1]).unwrap();
+    let mut ahead = new("comline/rust", "0.3.0", b"3");
+    ahead.description.ir_formats = vec![IR_FORMAT + 1];
+    store.install(ahead).unwrap();
+    assert_eq!(instead_of("0.1.0"), None);
+}
+
+#[test]
+fn a_component_is_found_by_name_and_version() {
+    let (_dir, store) = store();
+    for version in ["0.1.0", "0.2.0"] {
+        let wasm = version.as_bytes();
+        store.install(new("acme/rust", version, wasm)).unwrap();
+    }
+    let name: Name = "acme/rust".parse().unwrap();
+    let find = |version: Option<&str>| {
+        let version = version.map(|v| Version::parse(v).unwrap());
+        let found = store.find(&name, version.as_ref());
+        found.map(|c| c.manifest.version.to_string())
+    };
+    assert_eq!(find(None).unwrap(), "0.2.0");
+    assert_eq!(find(Some("0.1.0")).unwrap(), "0.1.0");
+    assert_eq!(find(Some("0.3.0")), None);
+    assert!(store.find(&"acme/go".parse().unwrap(), None).is_none());
+}
+
+#[test]
+fn a_renderer_is_the_default_for_its_formats() {
+    let (_dir, store) = store();
+    let mut markdown = new("comline/markdown", "0.2.0", b"wasm");
+    markdown.description = description(vec![]);
+    markdown.description.renderers = vec![RendererInfo {
+        id: "markdown".into(),
+        model_versions: vec![1],
+        version: "0.2.0".into(),
+        sites: true,
+    }];
+    store.install(markdown).unwrap();
+    let builtin = Version::parse("0.1.0+abc").unwrap();
+    let default = |format| store.default_renderer(format, Some(&builtin)).unwrap();
+    assert!(default("markdown").is_some());
+    assert!(default("html").is_none());
 }
 
 #[test]

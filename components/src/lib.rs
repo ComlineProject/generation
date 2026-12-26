@@ -176,8 +176,8 @@ pub enum Error {
     },
     #[error("`{name}` {version} is in a shared directory, which can't be changed from here")]
     Shared { name: Name, version: Version },
-    #[error("several components generate `{language}`: {}", listed(names))]
-    Ambiguous { language: String, names: Vec<Name> },
+    #[error("several installed components offer `{what}`: {}", listed(names))]
+    Ambiguous { what: String, names: Vec<Name> },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -365,16 +365,71 @@ impl Store {
         self.delete(&component.dir, &component.manifest.hash)
     }
 
-    /// The component that generates `language` where nothing names one.
+    /// The component `name`: exactly `version`, or else the newest that this
+    /// tool can talk to. When there's none, the newest, whose use then says why
+    /// it can't. `None` when it isn't installed.
+    pub fn find(&self, name: &Name, version: Option<&Version>) -> Option<Installed> {
+        let mut found = self.list().components;
+        found.retain(|c| {
+            c.manifest.name == *name && version.is_none_or(|v| c.manifest.version == *v)
+        });
+        newest(found)
+    }
+
+    /// The component to generate `language` with where nothing names one.
+    /// `builtin` is the version of the generator the tool itself has for it.
     ///
     /// - Comline's own (`comline/…`) comes before anyone else's, so installing
     ///   another one doesn't change what existing projects generate.
-    /// - Of one component's versions, the newest that this tool can talk to.
-    ///   When there's none, the newest, whose use then says why it can't.
+    /// - It takes the built-in one's place, unless that's newer or this tool
+    ///   can't talk to the installed one.
+    /// - Someone else's is taken only for a language that Comline has no
+    ///   generator for, here or installed.
     ///
-    /// `None` when nothing installed generates it.
-    pub fn default_for(&self, language: &str) -> Result<Option<Installed>> {
-        choose(language, self.list().components)
+    /// `None` for the built-in one, or for none at all.
+    pub fn default_generator(
+        &self,
+        language: &str,
+        builtin: Option<&Version>,
+    ) -> Result<Option<Installed>> {
+        self.default_for(language, builtin, |c| c.generates(language))
+    }
+
+    /// The component to render `format` with where nothing names one, chosen as
+    /// [`Store::default_generator`] does.
+    pub fn default_renderer(
+        &self,
+        format: &str,
+        builtin: Option<&Version>,
+    ) -> Result<Option<Installed>> {
+        self.default_for(format, builtin, |c| c.renders(format))
+    }
+
+    fn default_for(
+        &self,
+        what: &str,
+        builtin: Option<&Version>,
+        offers: impl Fn(&Installed) -> bool,
+    ) -> Result<Option<Installed>> {
+        let mut offering = self.list().components;
+        offering.retain(|c| offers(c));
+        let official = |c: &Installed| c.manifest.name.is_official();
+        if builtin.is_some() || offering.iter().any(official) {
+            offering.retain(official);
+        }
+        let mut names: Vec<Name> = offering.iter().map(|c| c.manifest.name.clone()).collect();
+        names.dedup();
+        if names.len() > 1 {
+            return Err(Error::Ambiguous {
+                what: what.to_string(),
+                names,
+            });
+        }
+        Ok(newest(offering).filter(|c| match builtin {
+            // Build metadata says nothing of which is newer.
+            Some(builtin) => c.usable() && c.manifest.version.cmp_precedence(builtin).is_ge(),
+            None => true,
+        }))
     }
 
     /// Moves `dir` aside, then deletes it, so that nothing reads half of it.
@@ -422,30 +477,21 @@ impl Installed {
             .any(|l| l.id.eq_ignore_ascii_case(language))
     }
 
+    fn renders(&self, format: &str) -> bool {
+        let renderers = &self.manifest.description.renderers;
+        renderers.iter().any(|r| r.id == format)
+    }
+
     fn usable(&self) -> bool {
         check_description(self.manifest.name.as_str(), &self.manifest.description).is_ok()
     }
 }
 
-/// [`Store::default_for`], among `components` in [`Listing`]'s order.
-fn choose(language: &str, components: Vec<Installed>) -> Result<Option<Installed>> {
-    let mut offering: Vec<Installed> = components
-        .into_iter()
-        .filter(|c| c.generates(language))
-        .collect();
-    if offering.iter().any(|c| c.manifest.name.is_official()) {
-        offering.retain(|c| c.manifest.name.is_official());
-    }
-    let mut names: Vec<Name> = offering.iter().map(|c| c.manifest.name.clone()).collect();
-    names.dedup();
-    if names.len() > 1 {
-        return Err(Error::Ambiguous {
-            language: language.to_string(),
-            names,
-        });
-    }
-    let at = offering.iter().position(Installed::usable).unwrap_or(0);
-    Ok(offering.into_iter().nth(at))
+/// Of one component's `versions`, the newest first: the first that this tool can
+/// talk to, or else the first.
+fn newest(versions: Vec<Installed>) -> Option<Installed> {
+    let at = versions.iter().position(Installed::usable).unwrap_or(0);
+    versions.into_iter().nth(at)
 }
 
 /// What a component is, by its own description: its kind, and the one version

@@ -76,8 +76,12 @@
           "type": "string"
         },
         "renderer": {
-          "description": "A renderer outside this binary: a path to a `.wasm` (run\nsandboxed) or to an executable, relative to `comline.toml`'s\ndirectory, run exactly like an external `generator`. Unset, the\nbuilt-in renderer for `format` is used.",
-          "type": "string"
+          "allOf": [
+            {
+              "$ref": "#/definitions/Program"
+            }
+          ],
+          "description": "The renderer to use, exactly like a target's `generator`: a path to a\n`.wasm` (run sandboxed) or to an executable, relative to\n`comline.toml`'s directory, or an installed component,\n`{ name = \"acme/docs\" }`. Unset, Comline's own renderer for each\nformat is used, installed or built in."
         },
         "timeout": {
           "description": "The wall-time limit for each call to `renderer`, in seconds.\nDefault 60.",
@@ -272,6 +276,33 @@
       },
       "type": "object"
     },
+    "Program": {
+      "anyOf": [
+        {
+          "description": "The path of a `.wasm` (run sandboxed) or of an executable, relative to `comline.toml`'s directory.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "description": "The name it was installed under, like `comline/rust` (`comline component list` shows them).",
+              "pattern": "^[a-z]([a-z0-9-]*[a-z0-9])?/[a-z]([a-z0-9-]*[a-z0-9])?$",
+              "type": "string"
+            },
+            "version": {
+              "description": "Exactly this version of it. Unset, the newest one installed.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A program outside this binary: the path of a `.wasm` or an executable, or an installed component by name."
+    },
     "Target": {
       "additionalProperties": false,
       "description": "One `[[generate.target]]` block: the settings for one language the\npackage declares. It does not decide which languages are generated, and\nnaming one `config.idp` doesn't declare is an error.",
@@ -305,8 +336,12 @@
           "type": "boolean"
         },
         "generator": {
-          "description": "A generator outside this binary: a path to a `.wasm` (run\nsandboxed) or to an executable, relative to `comline.toml`'s\ndirectory. Unset, the built-in generator for `language` is used.",
-          "type": "string"
+          "allOf": [
+            {
+              "$ref": "#/definitions/Program"
+            }
+          ],
+          "description": "The generator to use: a path to a `.wasm` (run sandboxed) or to an\nexecutable, relative to `comline.toml`'s directory, or an installed\ncomponent, `{ name = \"acme/go\" }`, with a `version` to hold it to one.\nUnset, Comline's own generator for `language` is used, installed or\nbuilt in; for a language Comline has none for, the installed one that\ngenerates it."
         },
         "lang_version": {
           "description": "Language/toolchain version selecting the generator (e.g. `1.88.0`).\nFalls back to the version the congregation declared for this language,\nand may raise it but never lower it.",

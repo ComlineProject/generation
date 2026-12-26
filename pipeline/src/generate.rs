@@ -18,6 +18,7 @@ use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
     self, Description, FileOut, Generated, Provenance, Request, Response,
 };
+use comline_codegen::program::Program;
 use comline_codegen::request::{self, Unmapped};
 use comline_codegen::targets::{self, TargetError};
 use comline_codegen::versions::LangVersion;
@@ -50,7 +51,7 @@ use crate::versions::{expand_versions, facts_for, FactsSource, Version, WorkingT
 
 /// An external generator, as its host opened and described it.
 pub struct Described {
-    /// What messages call it: its file name.
+    /// What messages call it: its file name, or its name as a component.
     pub name: String,
     /// What it handles, already checked against this protocol version and
     /// IR format ([`protocol::check_description`]).
@@ -59,19 +60,31 @@ pub struct Described {
 
 /// What [`generate_package`] leaves to its caller.
 pub trait Host {
-    /// Open and describe the external generator at `path` (absolute), each
-    /// call limited to `timeout`. Asked once per target that names it; a
+    /// Open and describe an external generator (a path is absolute), each
+    /// call limited to `timeout`. Asked once per target that uses it; a
     /// host keeps what it opened for [`Host::generate`].
-    fn describe(&mut self, path: &Path, timeout: Duration) -> Result<Described>;
+    fn describe(&mut self, generator: &Program, timeout: Duration) -> Result<Described>;
 
-    /// The external generator at `path`'s answer to `request`, as it gave
-    /// it: [`generate_package`] checks it whole.
+    /// The external generator's answer to `request`, as it gave it:
+    /// [`generate_package`] checks it whole.
     fn generate(
         &mut self,
-        path: &Path,
+        generator: &Program,
         timeout: Duration,
         request: GenerateRequest,
     ) -> Result<Response>;
+
+    /// The installed generator for `language` when its target names none, in
+    /// place of the built-in one, whose version is `builtin` (`None` without
+    /// one). `None` for the built-in one.
+    fn default_generator(
+        &mut self,
+        language: &str,
+        builtin: Option<&str>,
+    ) -> Result<Option<Program>> {
+        let _ = (language, builtin);
+        Ok(None)
+    }
 
     /// Something to show.
     fn event(&mut self, event: Event);
@@ -88,17 +101,25 @@ pub trait Host {
 struct Muted<'h>(&'h mut dyn Host);
 
 impl Host for Muted<'_> {
-    fn describe(&mut self, path: &Path, timeout: Duration) -> Result<Described> {
-        self.0.describe(path, timeout)
+    fn describe(&mut self, generator: &Program, timeout: Duration) -> Result<Described> {
+        self.0.describe(generator, timeout)
     }
 
     fn generate(
         &mut self,
-        path: &Path,
+        generator: &Program,
         timeout: Duration,
         request: GenerateRequest,
     ) -> Result<Response> {
-        self.0.generate(path, timeout, request)
+        self.0.generate(generator, timeout, request)
+    }
+
+    fn default_generator(
+        &mut self,
+        language: &str,
+        builtin: Option<&str>,
+    ) -> Result<Option<Program>> {
+        self.0.default_generator(language, builtin)
     }
 
     fn event(&mut self, _: Event) {}
@@ -373,7 +394,7 @@ fn refuse_missing_imports(request: &GenerateRequest, language: &str) -> Result<(
 enum Source {
     Builtin,
     External {
-        path: PathBuf,
+        program: Program,
         timeout: Duration,
         name: String,
     },
@@ -464,7 +485,7 @@ fn generate_into(
                 .timeout
                 .map(Duration::from_secs)
                 .unwrap_or(config::DEFAULT_TIMEOUT);
-            let described = host.describe(&config_dir.join(generator), timeout)?;
+            let described = host.describe(&generator.from_dir(config_dir), timeout)?;
             t.language = protocol::only_language(&described.name, &described.description)
                 .map_err(|e| miette!("{e}"))?;
         }
@@ -475,6 +496,19 @@ fn generate_into(
         for t in &mut resolved_targets {
             t.generator = linking.generator.clone();
             t.timeout = linking.timeout;
+        }
+    }
+    // Set on the target, so the crates of its linked dependencies are
+    // generated with the same one.
+    for t in &mut resolved_targets {
+        if t.generator.is_none() {
+            let builtin = registry.resolve(&t.language, &t.lang_version).ok();
+            let builtin = builtin.map(|r| r.generator.version);
+            t.generator = host.default_generator(&t.language, builtin)?;
+            if let (Some(generator), None) = (&t.generator, &linking) {
+                let language = &t.language;
+                host.event(Event::Note(format!("{language}: installed generator {generator}")));
+            }
         }
     }
 
@@ -499,8 +533,8 @@ fn generate_into(
 
         // The generator by its tables, and how it runs.
         let (resolved, source) = match &t.generator {
-            Some(path) => {
-                let described = host.describe(path, t.timeout)?;
+            Some(program) => {
+                let described = host.describe(program, t.timeout)?;
                 let info = protocol::select(
                     &described.name,
                     &described.description,
@@ -520,7 +554,7 @@ fn generate_into(
                     .map_err(|e| miette!("generator `{}`: {e}", described.name))?;
                 let version = LangVersion::parse(&t.lang_version).expect("`select` parsed it");
                 let source = Source::External {
-                    path: path.clone(),
+                    program: program.clone(),
                     timeout: t.timeout,
                     name: described.name,
                 };
@@ -689,7 +723,7 @@ fn generate_into(
                              `{}`, which isn't run from a dependency (cli#191): {}",
                             own.name,
                             own.root.display(),
-                            generator.display(),
+                            generator,
                             own.config.how_to_generate(&own.dir)?,
                         ));
                     }
@@ -843,7 +877,9 @@ fn generate_into(
                         .map_err(|e| miette!("{e}"))?;
                     protocol::respond(registry, &bytes)
                 }
-                Source::External { path, timeout, .. } => host.generate(path, *timeout, request)?,
+                Source::External {
+                    program, timeout, ..
+                } => host.generate(program, *timeout, request)?,
             };
             let Generated {
                 files,
@@ -1392,23 +1428,30 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         events: Vec<String>,
-        generated: Vec<PathBuf>,
+        generated: Vec<Program>,
+        /// What is installed for a language that names none.
+        default: Option<Program>,
+        /// The built-in generators' versions it was asked against.
+        asked: Vec<Option<String>>,
         /// What the external generator says of itself, if not what
         /// [`registry`]'s does.
         description: Option<Description>,
     }
 
     impl Host for Recorder {
-        fn describe(&mut self, path: &Path, _: Duration) -> Result<Described> {
+        fn describe(&mut self, generator: &Program, _: Duration) -> Result<Described> {
             let usual = || protocol::describe(&registry(per_schema));
             Ok(Described {
-                name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                name: match generator {
+                    Program::Path(path) => path.file_name().unwrap().to_string_lossy().into(),
+                    Program::Installed(installed) => installed.name.clone(),
+                },
                 description: self.description.clone().unwrap_or_else(usual),
             })
         }
 
-        fn generate(&mut self, path: &Path, _: Duration, _: GenerateRequest) -> Result<Response> {
-            self.generated.push(path.to_path_buf());
+        fn generate(&mut self, it: &Program, _: Duration, _: GenerateRequest) -> Result<Response> {
+            self.generated.push(it.clone());
             Ok(Response::Generate(Generated {
                 files: vec![FileOut {
                     path: "external.rs".into(),
@@ -1417,6 +1460,11 @@ mod tests {
                 diagnostics: vec!["a note from it".into()],
                 fingerprint: None,
             }))
+        }
+
+        fn default_generator(&mut self, _: &str, builtin: Option<&str>) -> Result<Option<Program>> {
+            self.asked.push(builtin.map(str::to_string));
+            Ok(self.default.clone())
         }
 
         fn event(&mut self, event: Event) {
@@ -1504,7 +1552,8 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(host.generated, [app.join("gen")]);
+        assert_eq!(host.generated, [Program::Path(app.join("gen"))]);
+        assert!(host.asked.is_empty(), "the target names one");
         let files: Vec<_> = plan.files().map(|f| f.dest.clone()).collect();
         assert_eq!(files, [app.join("generated/rust/external.rs")]);
         assert!(
@@ -1513,6 +1562,30 @@ mod tests {
             "{:?}",
             host.events
         );
+    }
+
+    #[test]
+    fn a_target_that_names_no_generator_takes_the_installed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package(&app, "");
+        let installed = Program::Installed(comline_codegen::program::Installed {
+            name: "comline/rust".into(),
+            version: Some("0.2.0".into()),
+        });
+        // With a built-in one or without, the host decides, told its version.
+        for (registry, builtin) in [(registry(failing), Some("0.1.0")), (Registry::new(), None)] {
+            let mut host = Recorder {
+                default: Some(installed.clone()),
+                ..Default::default()
+            };
+            let located = Located::find(&app).unwrap();
+            generate_package(located, &Overrides::default(), &registry, &mut host).unwrap();
+            assert_eq!(host.generated, [installed.clone()]);
+            assert_eq!(host.asked, [builtin.map(str::to_string)]);
+            let note = "note rust: installed generator comline/rust 0.2.0".to_string();
+            assert!(host.events.contains(&note), "{:?}", host.events);
+        }
     }
 
     /// Its description is read for the same warnings a built-in one's tables

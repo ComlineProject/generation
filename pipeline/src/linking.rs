@@ -19,6 +19,7 @@ use comline_codegen::config::{
     self, ComlineToml, DependencySource, Overrides, ResolvedTarget, VersionSpec,
 };
 use comline_codegen::fingerprint::{Record, RECORD_FILE};
+use comline_codegen::program::Program;
 use comline_codegen::{protocol, request, targets};
 use comline_codegen::{LinkedPackage, Mode, PackageSource};
 use comline_core::package::build::cas::objects::Commit;
@@ -48,7 +49,7 @@ pub struct Linking {
     pub dir: PathBuf,
     /// The generator each crate is generated with: the package's own for the
     /// target (`None`, the built-in), never a dependency's.
-    pub generator: Option<PathBuf>,
+    pub generator: Option<Program>,
     /// The package's wall-time limit for `generator`.
     pub timeout: Duration,
     /// Each package generated so far, by its crate name, with the directory
@@ -162,8 +163,9 @@ pub fn drop_own_generators(cfg: &mut ComlineToml) -> Vec<String> {
             false => format!("`{}`", t.language),
         };
         warnings.push(format!(
-            "the dependency's `generator = \"{generator}\"` for {language} isn't run: a linked \
-             dependency's crate is generated with the package's own generator (cli#191)"
+            "the dependency's `generator = {}` for {language} isn't run: a linked \
+             dependency's crate is generated with the package's own generator (cli#191)",
+            generator.toml()
         ));
         t.timeout = None;
         !t.language.is_empty()
