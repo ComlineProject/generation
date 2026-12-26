@@ -105,6 +105,11 @@ pub struct Manifest {
     /// The hash of its source archive, when it's known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Digest>,
+    /// The address of the repository it was downloaded from, to look for newer
+    /// releases in. None for one installed from a file. What installed it says
+    /// so, not its release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
     /// What it answered to `Describe` when it was installed.
     pub description: Description,
 }
@@ -118,6 +123,8 @@ pub struct New<'a> {
     /// The hashes its release states, if it states them.
     pub symbols: Option<Digest>,
     pub source: Option<Digest>,
+    /// The repository it was downloaded from, if it was.
+    pub repository: Option<String>,
 }
 
 /// An installed component.
@@ -269,6 +276,7 @@ impl Store {
             hash,
             symbols: new.symbols,
             source: new.source,
+            repository: new.repository,
             description: new.description,
         };
         for found in self.list().components {
@@ -289,6 +297,7 @@ impl Store {
                 // The same file: only what wasn't known before is new.
                 manifest.symbols = old.symbols.or(manifest.symbols);
                 manifest.source = old.source.or(manifest.source);
+                manifest.repository = old.repository.clone().or(manifest.repository);
                 if *old != manifest {
                     write(&found.dir, MANIFEST, &encode(&manifest))?;
                 }

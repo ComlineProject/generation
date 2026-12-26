@@ -42,6 +42,7 @@ fn new<'a>(name: &str, version: &str, wasm: &'a [u8]) -> New<'a> {
         description: description(vec![language("rust", version)]),
         symbols: None,
         source: None,
+        repository: None,
     }
 }
 
@@ -124,11 +125,19 @@ fn installing_the_same_file_again_changes_nothing() {
     // What its release adds is kept.
     let mut stated = new("comline/rust", "0.1.0", b"wasm");
     stated.source = Some(Digest::of(b"source"));
+    stated.repository = Some("https://example.com/comline-rust".into());
     store.install(stated).unwrap();
     let kept = store
         .install(new("comline/rust", "0.1.0", b"wasm"))
         .unwrap();
     assert_eq!(kept.manifest.source, Some(Digest::of(b"source")));
+
+    // Where it first came from stays, too.
+    let mut elsewhere = new("comline/rust", "0.1.0", b"wasm");
+    elsewhere.repository = Some("https://example.org/another".into());
+    let kept = store.install(elsewhere).unwrap();
+    let repository = kept.manifest.repository.as_deref();
+    assert_eq!(repository, Some("https://example.com/comline-rust"));
 }
 
 #[test]
