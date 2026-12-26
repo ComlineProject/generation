@@ -502,8 +502,11 @@ fn generate_into(
     // generated with the same one.
     for t in &mut resolved_targets {
         if t.generator.is_none() {
-            let builtin = registry.resolve(&t.language, &t.lang_version).ok();
-            let builtin = builtin.map(|r| r.generator.version);
+            // Whichever versions of the language it handles: one it doesn't is
+            // refused below, not left to someone else's generator.
+            let mut builtin = registry.generators();
+            let builtin = builtin.find(|g| g.language == t.language);
+            let builtin = builtin.map(|g| g.version);
             t.generator = host.default_generator(&t.language, builtin)?;
             if let (Some(generator), None) = (&t.generator, &linking) {
                 let language = &t.language;
@@ -1574,7 +1577,20 @@ mod tests {
             version: Some("0.2.0".into()),
         });
         // With a built-in one or without, the host decides, told its version.
-        for (registry, builtin) in [(registry(failing), Some("0.1.0")), (Registry::new(), None)] {
+        let mut too_new = Registry::new();
+        let handles = *registry(failing).generators().next().unwrap();
+        too_new.register(Generator {
+            versions: Versions {
+                floor: "99.0.0",
+                ..handles.versions
+            },
+            ..handles
+        });
+        for (registry, builtin) in [
+            (registry(failing), Some("0.1.0")),
+            (too_new, Some("0.1.0")),
+            (Registry::new(), None),
+        ] {
             let mut host = Recorder {
                 default: Some(installed.clone()),
                 ..Default::default()

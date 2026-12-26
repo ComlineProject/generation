@@ -16,11 +16,14 @@
 //! A component's directory appears whole or not at all, and what's read from it
 //! is checked against its hash every time.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
+use comline_codegen::described;
 use comline_codegen::protocol::{check_description, Description};
+use comline_codegen::{Generator, Registry};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
@@ -405,6 +408,54 @@ impl Store {
         self.default_for(format, builtin, |c| c.renders(format))
     }
 
+    /// The generator that a target naming none gets, for every language that
+    /// `builtin` or the store has one for, by the same choice as
+    /// [`Store::default_generator`]. The installed ones are here by their
+    /// descriptions, so the registry answers what's supported, and generates
+    /// only with the built-in ones.
+    ///
+    /// Also what was in the way of using one: those languages keep the built-in
+    /// generator, if there's one.
+    pub fn generators(&self, builtin: &Registry) -> (Registry, Vec<Error>) {
+        let Listing {
+            components,
+            mut problems,
+        } = self.list();
+        let mut registry = Registry::new();
+        builtin
+            .renderers()
+            .for_each(|r| registry.register_renderer(*r));
+
+        let installed = components
+            .iter()
+            .flat_map(|c| &c.manifest.description.languages);
+        let languages: BTreeSet<&str> = builtin
+            .generators()
+            .map(|g| g.language)
+            .chain(installed.map(|l| l.id.as_str()))
+            .collect();
+        for language in languages {
+            let own: Vec<Generator> = builtin
+                .generators()
+                .filter(|g| g.language == language)
+                .copied()
+                .collect();
+            let version = own.first().and_then(|g| Version::parse(g.version).ok());
+            let described = self
+                .default_generator(language, version.as_ref())
+                .and_then(|found| found.map(|c| c.described(language)).transpose());
+            let generators = match described {
+                Ok(described) => described.unwrap_or(own),
+                Err(e) => {
+                    problems.push(e);
+                    own
+                }
+            };
+            generators.into_iter().for_each(|g| registry.register(g));
+        }
+        (registry, problems)
+    }
+
     fn default_for(
         &self,
         what: &str,
@@ -477,6 +528,22 @@ impl Installed {
             .any(|l| l.id.eq_ignore_ascii_case(language))
     }
 
+    /// Its generators for `language`, one per floor, as its description has
+    /// them.
+    fn described(&self, language: &str) -> Result<Vec<Generator>> {
+        let languages = &self.manifest.description.languages;
+        languages
+            .iter()
+            .filter(|l| l.id == language)
+            .map(|l| {
+                described::generator(l).map_err(|why| Error::Description {
+                    name: self.manifest.name.clone(),
+                    why,
+                })
+            })
+            .collect()
+    }
+
     fn renders(&self, format: &str) -> bool {
         let renderers = &self.manifest.description.renderers;
         renderers.iter().any(|r| r.id == format)
@@ -520,6 +587,9 @@ fn identify(name: &Name, description: &Description) -> Result<(Kind, Version)> {
             ))
         }
     };
+    for language in &description.languages {
+        described::generator(language).map_err(refuse)?;
+    }
     let version = versions[0];
     if let Some(other) = versions.iter().find(|v| **v != version) {
         return Err(refuse(format!(

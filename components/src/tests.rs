@@ -245,6 +245,11 @@ fn a_component_has_to_say_what_it_is() {
         let error = install(languages, renderers).unwrap_err().to_string();
         assert!(error.contains(why), "{error}");
     }
+    let mut malformed = language("a", "1.0.0");
+    malformed.versions.floor = "old".into();
+    let error = install(vec![malformed], vec![]).unwrap_err().to_string();
+    assert!(error.contains("`old`, which isn't one"), "{error}");
+
     let installed = install(vec![], vec![renderer("0.1.0")]).unwrap();
     assert_eq!(installed.manifest.kind, Kind::Renderer);
 }
@@ -361,6 +366,46 @@ fn a_built_in_generator_gives_way_to_comlines_own_unless_it_is_newer() {
     ahead.description.ir_formats = vec![IR_FORMAT + 1];
     store.install(ahead).unwrap();
     assert_eq!(instead_of("0.1.0"), None);
+}
+
+#[test]
+fn every_languages_generator_is_the_one_a_target_gets() {
+    let (_dir, store) = store();
+    let builtin = |language: &'static str| {
+        let mut info = self::language(language, "0.2.0");
+        info.ext = "builtin".into();
+        described::generator(&info).unwrap()
+    };
+    let mut own = Registry::new();
+    own.register(builtin("rust"));
+    own.register(builtin("typescript"));
+    let install = |name: &str, language: &str, version: &str| {
+        let wasm = format!("{name} {version}");
+        let mut new = new(name, version, wasm.as_bytes());
+        new.description = description(vec![self::language(language, version)]);
+        store.install(new).unwrap()
+    };
+    let have = || {
+        let (registry, problems) = store.generators(&own);
+        let shown = |g: &Generator| format!("{} {} {}", g.language, g.version, g.ext);
+        let shown: Vec<String> = registry.generators().map(shown).collect();
+        (shown, problems)
+    };
+
+    install("comline/rust", "rust", "0.3.0");
+    install("comline/typescript", "typescript", "0.1.0");
+    install("acme/typescript", "typescript", "9.0.0");
+    install("acme/go", "go", "1.0.0");
+    let expected = ["go 1.0.0 x", "rust 0.3.0 x", "typescript 0.2.0 builtin"];
+    let (shown, problems) = have();
+    assert_eq!(shown, expected);
+    assert!(problems.is_empty(), "{problems:?}");
+
+    // One that can't be settled is left out, and says so.
+    install("other/go", "go", "1.0.0");
+    let (shown, problems) = have();
+    assert_eq!(shown, expected[1..]);
+    assert!(matches!(problems[..], [Error::Ambiguous { .. }]));
 }
 
 #[test]
