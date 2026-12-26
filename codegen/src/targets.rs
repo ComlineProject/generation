@@ -26,7 +26,7 @@
 use std::collections::BTreeMap;
 
 use comline_core::diagnostics::{Diagnostic, DiagnosticCode};
-use comline_core::package::config::ir::frozen::{self, FrozenUnit as ConfigUnit};
+use comline_core::package::config::ir::frozen::{self, FrozenUnit as ConfigUnit, ProvenGenerator};
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 
 use crate::config::DeclaredLang;
@@ -72,6 +72,109 @@ pub fn dependency_declarations(
         })
         .collect()
 }
+
+/// A package that names the generator it was proven with for a language.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proven {
+    /// The package, as the caller names it.
+    pub package: String,
+    pub generator: ProvenGenerator,
+}
+
+/// The packages among `packages`, each with its frozen config, that name the
+/// generator they were proven with for `language`, whichever version of the
+/// language it was. One that names none says nothing, so it isn't in it.
+pub fn proven<'a>(
+    packages: impl IntoIterator<Item = (&'a str, &'a [ConfigUnit])>,
+    language: &str,
+) -> Vec<Proven> {
+    let mut found = vec![];
+    for (package, config) in packages {
+        for unit in config {
+            let ConfigUnit::CodeGeneration(details) = unit else {
+                continue;
+            };
+            let declares = details
+                .name
+                .split_once('#')
+                .is_some_and(|(declared, _)| declared.eq_ignore_ascii_case(language));
+            if let (true, Some(generator)) = (declares, &details.generator) {
+                let one = Proven {
+                    package: package.to_owned(),
+                    generator: generator.clone(),
+                };
+                if !found.contains(&one) {
+                    found.push(one);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The generator to use for a language when the consumer chooses none: the
+/// one its packages were proven with, and the newest version of it where they
+/// name several. `None` when none of them names one.
+///
+/// One generator generates the whole graph, so packages proven with different
+/// generators have no default, nor do those that name two files as the same
+/// version of one: the consumer has to choose.
+pub fn default_generator(
+    language: &str,
+    proven: &[Proven],
+) -> Result<Option<ProvenGenerator>, NoDefaultGenerator> {
+    // A version core froze parses; one that doesn't sorts first.
+    let version = |p: &Proven| semver::Version::parse(&p.generator.version).ok();
+    let Some(newest) = proven.iter().max_by_key(|p| version(p)) else {
+        return Ok(None);
+    };
+    let agree = proven.iter().all(|p| {
+        p.generator.name == newest.generator.name
+            && (p.generator.version != newest.generator.version
+                || p.generator.hash == newest.generator.hash)
+    });
+    if !agree {
+        return Err(NoDefaultGenerator {
+            language: language.to_owned(),
+            proven: proven.to_vec(),
+        });
+    }
+    Ok(Some(newest.generator.clone()))
+}
+
+/// Those of `proven` that weren't proven with the generator file whose hash is
+/// `hash` (`blake3:...`): what they guarantee doesn't cover its output.
+pub fn proven_with_another<'a>(proven: &'a [Proven], hash: &str) -> Vec<&'a Proven> {
+    proven.iter().filter(|p| p.generator.hash != hash).collect()
+}
+
+/// The packages of a graph were proven with generators that differ, so none is
+/// the one to use unasked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoDefaultGenerator {
+    pub language: String,
+    pub proven: Vec<Proven>,
+}
+
+impl std::fmt::Display for NoDefaultGenerator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the packages were proven with different {} generators, and one has to generate them all:",
+            self.language
+        )?;
+        for Proven { package, generator } in &self.proven {
+            write!(
+                f,
+                "\n  `{package}`: {} {} ({})",
+                generator.name, generator.version, generator.hash
+            )?;
+        }
+        write!(f, "\nchoose one in `comline.toml`, with the {} target's `generator`", self.language)
+    }
+}
+
+impl std::error::Error for NoDefaultGenerator {}
 
 /// What each wire entry `configs` declare states, by canonical name: the
 /// package's `config.idp` and its dependencies', as the checks read them.
@@ -341,6 +444,7 @@ mod tests {
         use comline_core::package::config::ir::frozen::LanguageDetails;
         let config = vec![ConfigUnit::CodeGeneration(LanguageDetails {
             name: "rust#1.85.0".into(),
+            generator: None,
         })];
         let found = declared(&config);
         assert_eq!(found.len(), 1);
@@ -348,5 +452,93 @@ mod tests {
 
         let found = dependency_declarations(&[("net".into(), config)]);
         assert_eq!(found[0].0, "net");
+    }
+
+    /// A generator's name, its version and a digit for its hash.
+    type Named<'a> = (&'a str, &'a str, char);
+
+    /// A config declaring `languages`, each with the generator it was proven with.
+    fn config(languages: &[(&str, Option<Named>)]) -> Vec<ConfigUnit> {
+        use comline_core::package::config::ir::frozen::LanguageDetails;
+        languages
+            .iter()
+            .map(|(name, generator)| {
+                ConfigUnit::CodeGeneration(LanguageDetails {
+                    name: name.to_string(),
+                    generator: generator.map(|(name, version, digit)| ProvenGenerator {
+                        name: name.into(),
+                        version: version.into(),
+                        hash: hash(digit),
+                    }),
+                })
+            })
+            .collect()
+    }
+
+    fn hash(digit: char) -> String {
+        format!("blake3:{}", digit.to_string().repeat(64))
+    }
+
+    fn proven_in(packages: &[(&str, Vec<ConfigUnit>)]) -> Vec<Proven> {
+        proven(packages.iter().map(|(name, config)| (*name, config.as_slice())), "rust")
+    }
+
+    #[test]
+    fn without_a_generator_named_there_is_no_default() {
+        let named = proven_in(&[
+            ("app", config(&[("rust#1.85.0", None)])),
+            ("net", config(&[("typescript#5.0", Some(("comline/typescript", "0.3.0", 'a')))])),
+        ]);
+        assert_eq!(named, []);
+        assert_eq!(default_generator("rust", &named), Ok(None));
+    }
+
+    #[test]
+    fn the_newest_version_named_is_the_default_and_the_rest_are_told() {
+        let named = proven_in(&[
+            ("app", config(&[("rust#1.85.0", Some(("comline/rust", "0.9.0", 'a')))])),
+            ("net", config(&[("rust#1.70.0", Some(("comline/rust", "0.10.0", 'b')))])),
+            ("log", config(&[("rust#1.70.0", Some(("comline/rust", "0.10.0-rc.1", 'c')))])),
+            ("ids", config(&[("rust#1.70.0", None)])),
+        ]);
+        let default = default_generator("rust", &named).unwrap().unwrap();
+        assert_eq!((default.version.as_str(), default.hash), ("0.10.0", hash('b')));
+
+        let others = |digit: char| -> Vec<&str> {
+            proven_with_another(&named, &hash(digit)).iter().map(|p| p.package.as_str()).collect()
+        };
+        assert_eq!(others('b'), ["app", "log"]);
+        assert_eq!(others('d'), ["app", "net", "log"]);
+    }
+
+    #[test]
+    fn different_generators_or_files_have_no_default() {
+        for (name, version) in [("acme/rust", "0.1.0"), ("comline/rust", "0.3.0")] {
+            let named = proven_in(&[
+                ("app", config(&[("rust#1.85.0", Some(("comline/rust", "0.3.0", 'a')))])),
+                ("net", config(&[("rust#1.85.0", Some((name, version, 'b')))])),
+            ]);
+            let differ = default_generator("rust", &named).unwrap_err();
+            let text = differ.to_string();
+            assert!(text.contains(&format!("`net`: {name} {version} ({})", hash('b'))), "{text}");
+            assert!(text.contains("`app`: comline/rust 0.3.0"), "{text}");
+        }
+    }
+
+    #[test]
+    fn two_files_for_an_older_version_dont_matter() {
+        let named = proven_in(&[
+            ("app", config(&[("rust#1.85.0", Some(("comline/rust", "0.3.0", 'a')))])),
+            ("net", config(&[("rust#1.85.0", Some(("comline/rust", "0.3.0", 'b')))])),
+            ("log", config(&[("rust#1.85.0", Some(("comline/rust", "0.4.0", 'c')))])),
+        ]);
+        assert_eq!(default_generator("rust", &named).unwrap().unwrap().version, "0.4.0");
+    }
+
+    #[test]
+    fn a_package_that_names_one_twice_is_listed_once() {
+        let one = Some(("comline/rust", "0.3.0", 'a'));
+        let named = proven_in(&[("app", config(&[("rust#1.70.0", one), ("rust#1.85.0", one)]))]);
+        assert_eq!(named.len(), 1);
     }
 }
