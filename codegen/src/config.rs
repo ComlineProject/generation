@@ -21,6 +21,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::program::Program;
 use crate::validation::ValidateOnDecode;
 use crate::versions::LangVersion;
 use crate::Mode;
@@ -246,11 +247,12 @@ pub struct Doc {
     /// documents one version instead.
     #[schemars(extend("default" = "all"))]
     pub versions: Option<DocVersions>,
-    /// A renderer outside this binary: a path to a `.wasm` (run
-    /// sandboxed) or to an executable, relative to `comline.toml`'s
-    /// directory, run exactly like an external `generator`. Unset, the
-    /// built-in renderer for `format` is used.
-    pub renderer: Option<String>,
+    /// The renderer to use, exactly like a target's `generator`: a path to a
+    /// `.wasm` (run sandboxed) or to an executable, relative to
+    /// `comline.toml`'s directory, or an installed component,
+    /// `{ name = "acme/docs" }`. Unset, Comline's own renderer for each
+    /// format is used, installed or built in.
+    pub renderer: Option<Program>,
     /// The wall-time limit for each call to `renderer`, in seconds.
     /// Default 60.
     #[schemars(range(min = 1))]
@@ -440,10 +442,13 @@ pub struct Target {
     #[serde(default)]
     #[schemars(transform = no_default)]
     pub language: String,
-    /// A generator outside this binary: a path to a `.wasm` (run
-    /// sandboxed) or to an executable, relative to `comline.toml`'s
-    /// directory. Unset, the built-in generator for `language` is used.
-    pub generator: Option<String>,
+    /// The generator to use: a path to a `.wasm` (run sandboxed) or to an
+    /// executable, relative to `comline.toml`'s directory, or an installed
+    /// component, `{ name = "acme/go" }`, with a `version` to hold it to one.
+    /// Unset, Comline's own generator for `language` is used, installed or
+    /// built in; for a language Comline has none for, the installed one that
+    /// generates it.
+    pub generator: Option<Program>,
     /// The wall-time limit for each call to `generator`, in seconds.
     /// Default 60.
     #[schemars(range(min = 1))]
@@ -882,7 +887,7 @@ pub struct Overrides<'a> {
 pub struct ResolvedTarget {
     pub language: String,
     /// See [`Target::generator`], made absolute.
-    pub generator: Option<PathBuf>,
+    pub generator: Option<Program>,
     /// See [`Target::timeout`].
     pub timeout: std::time::Duration,
     pub lang_version: String,
@@ -1141,7 +1146,7 @@ pub fn resolve(
 
     if let Some(t) = cfg.generate.targets.iter().find(|t| t.language.is_empty()) {
         return Err(match &t.generator {
-            Some(g) => miette!("`[[generate.target]]` with `generator = \"{g}\"` needs `language`"),
+            Some(g) => miette!("`[[generate.target]]` with `generator = {}` needs `language`", g.toml()),
             None => miette!("a `[[generate.target]]` sets no `language`"),
         });
     }
@@ -1440,14 +1445,14 @@ pub fn resolve(
         }
         if t.timeout.is_some() && t.generator.is_none() {
             return Err(miette!(
-                "target `{}`: `timeout` limits an external `generator`, and this target uses the \
-                 built-in one",
+                "target `{}`: `timeout` limits the `generator` a target names, and this one \
+                 names none",
                 t.language
             ));
         }
         resolved.push(ResolvedTarget {
             language: t.language.clone(),
-            generator: t.generator.as_ref().map(|g| work_dir.join(g)),
+            generator: t.generator.as_ref().map(|g| g.from_dir(work_dir)),
             timeout: t
                 .timeout
                 .map(std::time::Duration::from_secs)
@@ -1704,7 +1709,7 @@ mod tests {
         assert!(toml::from_str::<ComlineToml>("[doc]\nversions = \"some\"\n").is_err());
         assert!(toml::from_str::<ComlineToml>("[doc]\nversions = { first = 2 }\n").is_err());
         assert!(toml::from_str::<ComlineToml>("[doc]\nformat = \"json\"\n").is_err());
-        assert_eq!(cfg.doc.renderer.as_deref(), Some("r.wasm"));
+        assert_eq!(cfg.doc.renderer, Some(Program::Path("r.wasm".into())));
         assert_eq!(cfg.doc.timeout, Some(5));
         assert_eq!(cfg.doc.changelog_from.as_deref(), Some("0.1.0"));
         assert_eq!(cfg.doc.links["std"], "https://x/std");
