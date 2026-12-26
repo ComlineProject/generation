@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 mod digest;
 mod name;
+pub mod trust;
 mod wasm;
 
 pub use digest::Digest;
@@ -185,6 +186,10 @@ pub enum Error {
         expected: Digest,
         found: Digest,
     },
+    #[error("`{}` can't be read: {why}", path.display())]
+    Trust { path: PathBuf, why: String },
+    #[error("`{}` was written by a newer comline", path.display())]
+    NewerTrust { path: PathBuf },
     #[error("`{name}` {why}")]
     Description { name: Name, why: String },
     #[error("`{name}` {version} is already installed as another file ({installed})")]
