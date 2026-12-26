@@ -174,7 +174,7 @@ impl Resolved {
 /// Why a declared target has no generator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unresolved {
-    /// This build has no generator for the language at all.
+    /// No generator for the language at all, built in or installed.
     UnknownLanguage { language: String },
     /// The version isn't dotted numbers.
     BadVersion { language: String, version: String },
@@ -189,7 +189,7 @@ pub enum Unresolved {
 impl fmt::Display for Unresolved {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Unresolved::UnknownLanguage { language } => write!(f, "this build of comline has no {language} generator"),
+            Unresolved::UnknownLanguage { language } => write!(f, "there's no {language} generator"),
             Unresolved::BadVersion { language, version } => {
                 write!(f, "`{language}#{version}`: `{version}` isn't a version - expected dotted numbers, like `1.70.0`")
             }
@@ -387,7 +387,7 @@ mod tests {
         );
         assert_eq!(
             registry.resolve("go", "1.21").unwrap_err().to_string(),
-            "this build of comline has no go generator"
+            "there's no go generator"
         );
     }
 

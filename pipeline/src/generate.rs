@@ -578,12 +578,11 @@ fn generate_into(
                     Err(TargetError::Unresolved(Unresolved::UnknownLanguage { .. })) => {
                         return Err(miette!(
                             "no generator for `{}` (version `{}`)\n  \
-                     help: this build of comline has no {} generator. Install one that \
-                     does, or narrow the set in {}:\n      \
+                     help: install one with `comline component add`, name one in the \
+                     target's `generator`, or narrow the set in {}:\n      \
                      [generate]\n      only = [...]",
                             t.language,
                             t.lang_version,
-                            t.language,
                             config::FILE_NAME,
                         ))
                     }

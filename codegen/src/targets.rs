@@ -249,8 +249,8 @@ pub fn check_declared(registry: &Registry, package: &Package) -> Findings {
             Ok(resolved) => resolved,
             Err(TargetError::Unresolved(Unresolved::UnknownLanguage { language })) => {
                 findings.problems.push(format!(
-                    "`{language}#{}` can't be checked: this build of comline has no {language} generator \
-                     - build with one that does, or remove the declaration",
+                    "`{language}#{}` can't be checked: there's no {language} generator \
+                     - install one with `comline component add`, or remove the declaration",
                     d.lang_version
                 ));
                 continue;
