@@ -7,6 +7,7 @@
 //!
 //! - [`locate`]: which `comline.toml` a run reads, and the package it
 //!   names.
+//! - [`output`]: which directories a run may write to.
 //! - [`history`]: the package's build history in `.comline/`, and what each
 //!   build stored.
 //! - [`versions`]: the package versions a target selects
@@ -26,6 +27,7 @@ pub mod generate;
 pub mod history;
 pub mod linking;
 pub mod locate;
+pub mod output;
 pub mod versions;
 
 pub use error::{ConfigError, HistoryError};

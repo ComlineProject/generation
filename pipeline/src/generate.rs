@@ -46,6 +46,7 @@ use crate::linking::{
     DEPS_DIR,
 };
 use crate::locate::Located;
+use crate::output;
 use crate::dependency_config::{Configuration, Configurations};
 use crate::versions::{expand_versions, facts_for, FactsSource, Version, WorkingTree};
 
@@ -492,6 +493,9 @@ fn generate_into(
     }
 
     let mut resolved_targets = config::resolve(&cfg, &declared, config_dir, overrides)?;
+    for t in &resolved_targets {
+        output::check(t, config_dir, package_dir)?;
+    }
     if let Some(linking) = &linking {
         for t in &mut resolved_targets {
             t.generator = linking.generator.clone();
