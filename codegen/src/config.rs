@@ -942,6 +942,7 @@ impl ResolvedTarget {
             "spec_version" => spec_version,
             _ => package_version,
         })?;
+        stays_in_out(&self.layout, &rel)?;
         Ok(self.out.join(rel))
     }
 
@@ -1077,15 +1078,32 @@ fn parse_layout(layout: &str) -> Result<Vec<LayoutPiece<'_>>> {
     Ok(pieces)
 }
 
-/// Check a `layout` as [`resolve`] does, without rendering it: for an editor
-/// checking `comline.toml` as it's typed.
+/// Check a `layout` before there's anything to render it with, as an editor
+/// does while `comline.toml` is typed: its placeholders, as [`resolve`] does,
+/// and that it stays in `out`.
 pub fn check_layout(layout: &str) -> Result<()> {
-    parse_layout(layout).map(|_| ())
+    stays_in_out(layout, &render_layout(layout, |variable| variable)?)
+}
+
+/// Whether `path`, which `layout` rendered to, is one under `out`: joined to
+/// it, an absolute one would replace it, and a `..` could climb out of it.
+fn stays_in_out(layout: &str, path: &str) -> Result<()> {
+    use std::path::Component;
+    let inside = Path::new(path)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    if inside {
+        return Ok(());
+    }
+    Err(miette!(
+        "bad `layout` `{layout}`: files go under `out`, and `{path}` could leave it - it can't have \
+         `..` or start with `/`"
+    ))
 }
 
 /// `layout` with each placeholder replaced by `value(variable)`, in one
 /// pass: a value is written as it is, even one holding `{{`.
-fn render_layout<'v>(layout: &str, value: impl Fn(&str) -> &'v str) -> Result<String> {
+fn render_layout<'v>(layout: &str, value: impl Fn(&'static str) -> &'v str) -> Result<String> {
     Ok(parse_layout(layout)?
         .into_iter()
         .map(|piece| match piece {
@@ -2195,6 +2213,29 @@ mod tests {
             t.dest_for("app::chat", "rs", "1", "").unwrap(),
             Path::new("/x/generated/rust/app::chat.rs")
         );
+    }
+
+    #[test]
+    fn a_layout_stays_in_out() {
+        for layout in [
+            "../src/{{namespace}}.{{ext}}",
+            "{{language}}/../../{{namespace}}.{{ext}}",
+            "/{{namespace}}.{{ext}}",
+        ] {
+            let error = check_layout(layout).unwrap_err().to_string();
+            assert!(error.contains("files go under `out`"), "{layout}: {error}");
+            let t = target(&format!("layout = \"{layout}\"\n")).unwrap();
+            assert!(t.dest_for("a", "rs", "1", "").is_err(), "{layout}");
+        }
+        check_layout("./{{language}}/..{{namespace}}.{{ext}}").unwrap();
+
+        // Only known once it's rendered: a package that was never built has
+        // no version, and this one would start with `/`.
+        let versioned = "{{package_version}}/{{namespace}}.{{ext}}";
+        check_layout(versioned).unwrap();
+        let t = target(&format!("layout = \"{versioned}\"\n")).unwrap();
+        assert!(t.dest_for("a", "rs", "1", "0.1.0").is_ok());
+        assert!(t.dest_for("a", "rs", "1", "").is_err());
     }
 
     #[test]
