@@ -21,6 +21,7 @@
 //!     register: comline_codegen_rust::register,
 //!     support: comline_codegen_rust::SUPPORT,
 //!     versions: comline_codegen_rust::VERSIONS,
+//!     uncompiled: Some(&[]),
 //! };
 //!
 //! #[test]
@@ -31,8 +32,11 @@
 //!
 //! `CONFORMANCE_BLESS=1` regenerates what these check: the goldens, and the
 //! generator's `FEATURES.md` and `features.json`.
+//!
+//! [`cases`] is every fixture as the request the harness makes of it, for what
+//! a generator's own tests do with the output: compile it, or time making it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +65,11 @@ pub struct Generator {
     pub support: SupportTable,
     /// Which versions of its language it handles.
     pub versions: Versions,
+    /// The fixtures whose output doesn't compile, each with why, from a test
+    /// of the generator's own that compiles every one of [`cases`]; `None`
+    /// without such a test. A claim is at `compiles` when all the fixtures
+    /// that prove it compile, and at `generates` otherwise.
+    pub uncompiled: Option<&'static [(&'static str, &'static str)]>,
 }
 
 impl Generator {
@@ -114,6 +123,30 @@ fn golden_dir(root: &Path, g: &Generator, fixture: &str, version: &str) -> PathB
         format!("{}@{version}", g.language)
     };
     root.join(fixture).join(name)
+}
+
+/// One fixture at one version, as the request the harness makes of it.
+pub struct Case {
+    /// The fixture's name, which its goldens are under.
+    pub fixture: &'static str,
+    /// One of the generator's version boundaries, the floor first.
+    pub version: &'static str,
+    pub request: GenerateRequest,
+}
+
+/// Every fixture `g` generates, at each of its version boundaries: the corpus
+/// without what it refuses for a feature it doesn't support there.
+pub fn cases(g: &Generator) -> Vec<Case> {
+    let mut cases = Vec::new();
+    for fx in corpus() {
+        for version in g.boundaries() {
+            if !refused(g, &fx, version) {
+                let request = request(g, &fx, version);
+                cases.push(Case { fixture: fx.name, version, request });
+            }
+        }
+    }
+    cases
 }
 
 fn request(g: &Generator, fx: &Fixture, version: &str) -> GenerateRequest {
@@ -421,9 +454,15 @@ pub fn support_is_proven(g: &Generator, reports: &Path) {
     let corpus = corpus();
     let mut failures = Vec::new();
     let mut evidence: BTreeMap<(String, Feature), Vec<String>> = BTreeMap::new();
+    let mut compiled: BTreeSet<(String, Feature)> = BTreeSet::new();
 
     let lang = g.language;
     let table = g.support;
+    for (name, _) in g.uncompiled.unwrap_or_default() {
+        if !corpus.iter().any(|fx| fx.name == *name) {
+            failures.push(format!("{lang}: `uncompiled` names `{name}`, which is no fixture"));
+        }
+    }
     for problem in g.versions.problems(table) {
         failures.push(format!("{lang}: {problem}"));
     }
@@ -592,7 +631,13 @@ pub fn support_is_proven(g: &Generator, reports: &Path) {
                 }
             }
         }
-        evidence.insert((lang.to_string(), feature), all_proven);
+        let key = (lang.to_string(), feature);
+        if let Some(uncompiled) = g.uncompiled {
+            if !all_proven.iter().any(|name| uncompiled.iter().any(|(fixture, _)| fixture == name)) {
+                compiled.insert(key.clone());
+            }
+        }
+        evidence.insert(key, all_proven);
     }
 
     // The report, from what was proven.
@@ -617,7 +662,7 @@ pub fn support_is_proven(g: &Generator, reports: &Path) {
         ),
         (
             reports.join("features.json"),
-            serde_json::to_string_pretty(&features::claims(&columns, &evidence)).unwrap() + "\n",
+            serde_json::to_string_pretty(&features::claims(&columns, &evidence, &compiled)).unwrap() + "\n",
         ),
     ];
     for (path, contents) in &files {

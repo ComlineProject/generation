@@ -16,7 +16,7 @@
 //! CLI's pre-generation check, `comline targets --features`, the editor's
 //! warnings, and the rendered matrix ([`markdown`], [`json`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use comline_core::schema::idl::annotations::{
@@ -1071,10 +1071,12 @@ pub fn markdown(columns: &[Column], evidence: &BTreeMap<(String, Feature), Vec<S
 /// "conformance"), one subject per generator with its versions, each claim with the fixtures
 /// that prove it (`evidence`, per (generator, feature)). A supported or
 /// partial claim is at `generates`: its fixtures generate, and their goldens
-/// hold them. The features and the ladder are in [`catalog`].
+/// hold them. One in `compiled` is at `compiles`: what they generate compiles
+/// too. The features and the ladder are in [`catalog`].
 pub fn claims(
     columns: &[Column],
     evidence: &BTreeMap<(String, Feature), Vec<String>>,
+    compiled: &BTreeSet<(String, Feature)>,
 ) -> serde_json::Value {
     let subjects: Vec<serde_json::Value> = columns
         .iter()
@@ -1083,10 +1085,12 @@ pub fn claims(
                 .iter()
                 .map(|&f| {
                     let s = support_for(c.support, f);
-                    let proof = evidence.get(&(c.generator.to_string(), f)).cloned().unwrap_or_default();
+                    let key = (c.generator.to_string(), f);
+                    let proof = evidence.get(&key).cloned().unwrap_or_default();
                     let mut claim = serde_json::json!({ "state": s.state.id(), "proven_by": proof, "failing": [] });
                     if matches!(s.state, State::Supported | State::Partial) {
-                        claim["level"] = "generates".into();
+                        let level = if compiled.contains(&key) { "compiles" } else { "generates" };
+                        claim["level"] = level.into();
                     }
                     for (key, value) in [("note", s.note), ("tracking", s.tracking)] {
                         if let Some(value) = value {
@@ -1533,11 +1537,22 @@ mod tests {
             table.contains("✅ supported from 1.75.0 (❌ below: `async fn` in traits)"),
             "{table}"
         );
-        let claims = claims(&columns, &BTreeMap::new());
-        let connections = &claims["subjects"][0]["claims"]["connections"];
+        let report = claims(&columns, &BTreeMap::new(), &BTreeSet::new());
+        let connections = &report["subjects"][0]["claims"]["connections"];
         assert_eq!(connections["state"], "supported");
         assert_eq!(connections["level"], "generates");
-        assert_eq!(claims["subjects"][0]["name"], "rust");
-        assert_eq!(claims["subjects"][0]["versions"]["changes"][0], "1.75.0");
+        assert_eq!(report["subjects"][0]["name"], "rust");
+        assert_eq!(report["subjects"][0]["versions"]["changes"][0], "1.75.0");
+
+        // Compiled, and only where it was: neither another generator's claim
+        // nor one that isn't supported.
+        let compiled = [("rust", Feature::Connections), ("rust", Feature::Structs), ("other", Feature::Enums)]
+            .map(|(generator, feature)| (generator.to_string(), feature))
+            .into();
+        let report = claims(&columns, &BTreeMap::new(), &compiled);
+        let claims = &report["subjects"][0]["claims"];
+        assert_eq!(claims["connections"]["level"], "compiles");
+        assert_eq!(claims["structs"]["level"], serde_json::Value::Null);
+        assert_eq!(claims["enums"]["level"], serde_json::Value::Null);
     }
 }
