@@ -69,7 +69,9 @@ jobs:
           pattern: report-*
           path: reports
           merge-multiple: true
-      - uses: Kinflou/langsframew/.github/actions/publish-report@5cf2fc511fdbead4f7066ec6d2aebf28f0b51c00 # v0.3.1
+      - uses: Kinflou/langsframew/.github/actions/publish-report@45e065ad02c19c22998dacfa58221e6465acf5a2 # v0.20.0
         with:
           reports: reports/generation.coverage.json
           readme: .github/reports-branch.md
+          site: ComlineProject/observatory/site.yml
+          site-token: ${{ secrets.OBSERVATORY_TOKEN }}
