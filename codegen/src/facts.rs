@@ -598,7 +598,7 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
     let (package_version, pre) = version(&facts.version)
         .ok_or_else(|| eyre!("package version `{}` isn't `major.minor.patch[-pre]`", facts.version))?;
 
-    let format = crate::wire::connection_format(&req.wire, &req.wire_format, &connection.envelope);
+    let format = crate::wire::connection_format(&req.wire, &req.wire_format, &connection.envelope)?;
     let formats = facts.wire_entries.iter().filter(|e| e.kind == "format").count();
     let mut wire_entries = vec![];
     for e in &facts.wire_entries {

@@ -22,6 +22,7 @@ pub mod fingerprint;
 pub mod modules;
 pub mod program;
 pub mod naming;
+pub mod opening;
 pub mod protocol;
 pub mod request;
 pub mod stdlib;
