@@ -14,7 +14,7 @@ use std::time::Duration;
 use comline_codegen::config::{self, Overrides, VersionSpec};
 use comline_codegen::described;
 use comline_codegen::docs::{self, Topic};
-use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
+use comline_codegen::fingerprint::{self, Fingerprint, GeneratedBy, Record, RECORD_FILE};
 use comline_codegen::protocol::{
     self, Description, FileOut, Generated, Provenance, Request, Response,
 };
@@ -434,7 +434,33 @@ enum Source {
         program: Program,
         timeout: Duration,
         name: String,
+        /// [`Described::hash`].
+        hash: Option<String>,
     },
+}
+
+/// What a package's record says generated it, with `source`, whose own version
+/// is `version` (empty when it doesn't say).
+fn generated_by(source: &Source, language: &str, version: &str) -> GeneratedBy {
+    let (name, hash, local) = match source {
+        Source::Builtin => (language, None, false),
+        Source::External {
+            program,
+            name,
+            hash,
+            ..
+        } => (
+            name.as_str(),
+            hash.clone(),
+            matches!(program, Program::Path(_)),
+        ),
+    };
+    GeneratedBy {
+        name: name.to_string(),
+        version: (!version.is_empty()).then(|| version.to_string()),
+        hash,
+        local,
+    }
 }
 
 /// [`generate_package`], adding to `plan`. `linking` is where the crates of a
@@ -636,6 +662,7 @@ fn generate_into(
                     program: program.clone(),
                     timeout: t.timeout,
                     name: described.name,
+                    hash: described.hash,
                 };
                 (Resolved { generator, version }, source)
             }
@@ -678,6 +705,7 @@ fn generate_into(
             Source::Builtin => format!("`{}` generator", t.language),
             Source::External { name, .. } => format!("generator `{name}`"),
         };
+        let generated_by = generated_by(&source, &t.language, resolved.generator.version);
         let ext = resolved.generator.ext;
         // The page the generator itself names for its connections.
         let connections_doc = docs::link(resolved.generator.docs, Topic::Connections);
@@ -1013,7 +1041,7 @@ fn generate_into(
                     // How the package was generated, and what, for a later
                     // run to compare against without generating it again.
                     if let Some(fingerprint) = &fingerprint {
-                        let record = Record::new(
+                        let mut record = Record::new(
                             fingerprint,
                             record_package.as_str(),
                             record_schemas.iter().cloned(),
@@ -1021,6 +1049,7 @@ fn generate_into(
                                 .iter()
                                 .map(|f| (f.path.as_str(), f.contents.as_slice())),
                         );
+                        record.generated_by = Some(generated_by.clone());
                         files.push(PlannedFile {
                             dest: root.join(RECORD_FILE),
                             path: RECORD_FILE.to_string(),
@@ -1520,6 +1549,8 @@ mod tests {
         /// What the external generator says of itself, if not what
         /// [`registry`]'s does.
         description: Option<Description>,
+        /// What the external generator states. Without one, no record is written.
+        fingerprint: Option<Fingerprint>,
     }
 
     impl Host for Recorder {
@@ -1543,7 +1574,7 @@ mod tests {
                     contents: b"// external\n".to_vec(),
                 }],
                 diagnostics: vec!["a note from it".into()],
-                fingerprint: None,
+                fingerprint: self.fingerprint.clone(),
             }))
         }
 
@@ -1864,6 +1895,47 @@ mod tests {
         assert_eq!(
             record.files.keys().map(String::as_str).collect::<Vec<_>>(),
             generated
+        );
+    }
+
+    #[test]
+    fn a_record_names_the_generator_that_ran_and_no_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package(&app, "");
+        let recorded = |generator: &str, registry: &Registry| {
+            let target = format!(
+                "[generate]\nmode = \"lib\"\n[[generate.target]]\nlanguage = \"rust\"\n{generator}"
+            );
+            std::fs::write(app.join(config::FILE_NAME), target).unwrap();
+            let mut host = Recorder {
+                hash: Some("blake3:c".into()),
+                fingerprint: Some(Fingerprint::new("rust", 1, BTreeMap::new())),
+                ..Default::default()
+            };
+            let found = Located::find(&app).unwrap();
+            let plan = generate_package(found, &Overrides::default(), registry, &mut host).unwrap();
+            let file = plan.files().find(|f| f.path == RECORD_FILE).unwrap();
+            let text = String::from_utf8(file.contents.clone()).unwrap();
+            assert!(!text.contains("tools"), "{text}");
+            Record::from_toml(&text).unwrap().generated_by.unwrap()
+        };
+        let by = |name: &str, hash: Option<&str>, local| GeneratedBy {
+            name: name.into(),
+            version: Some("0.1.0".into()),
+            hash: hash.map(Into::into),
+            local,
+        };
+
+        assert_eq!(recorded("", &registry(per_schema)), by("rust", None, false));
+        let none = Registry::new();
+        assert_eq!(
+            recorded("generator = { name = \"comline/rust\" }\n", &none),
+            by("comline/rust", Some("blake3:c"), false)
+        );
+        assert_eq!(
+            recorded("generator = \"tools/gen.wasm\"\n", &none),
+            by("gen.wasm", Some("blake3:c"), true)
         );
     }
 

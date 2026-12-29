@@ -202,6 +202,28 @@ pub fn no_parts(_: &GenerateRequest) -> BTreeMap<String, String> {
 /// fingerprint, and a hash of each file it wrote there.
 pub const RECORD_FILE: &str = ".comline-generated.toml";
 
+/// Which generator wrote a package, for whoever reads its [`Record`].
+///
+/// It isn't in the [`Fingerprint`]: a release that writes the same output keeps
+/// its API revision, and the packages an earlier one generated stay linkable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedBy {
+    /// A component's name (`comline/rust`), the file name of one that
+    /// `comline.toml` names by path, or a built-in one's language.
+    pub name: String,
+    /// Its own version, if it says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The hash of the file that ran, `blake3:<64 hex digits>`: it tells two
+    /// builds of one version apart. `None` for a built-in one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// Whether `comline.toml` names it by path. The path itself isn't recorded:
+    /// it's of one machine, and the record goes wherever the package does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local: bool,
+}
+
 /// What [`RECORD_FILE`] holds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -213,6 +235,10 @@ pub struct Record {
     /// [`Fingerprint::hex`], for reading at a glance; [`Record::fingerprint`]
     /// is what's compared.
     pub hash: String,
+    /// Only to be read: nothing compares it. `None` in a record written
+    /// before it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_by: Option<GeneratedBy>,
     pub parts: BTreeMap<String, String>,
     /// The IR hash of each of the package's own schemas, by its canonical
     /// namespace in the package (`geo`, not `shared::geo`), as `0x` and 16
@@ -240,6 +266,7 @@ impl Record {
             api_revision: fingerprint.api_revision,
             package: package.into(),
             hash: fingerprint.hex(),
+            generated_by: None,
             parts: fingerprint.parts.clone(),
             schemas: schemas
                 .into_iter()
@@ -451,6 +478,33 @@ mod tests {
         assert_eq!(read.files["Cargo.toml"], file_hash(b"[package]"));
         assert_eq!(read.package, "app");
         assert_eq!(read.schemas["geo"], "0x0000000000000007");
+    }
+
+    #[test]
+    fn what_generated_a_package_is_recorded_and_not_compared() {
+        let fp = fingerprint(&[("external_std", "true")]);
+        let unnamed = Record::new(&fp, "app", [], []);
+        assert!(!unnamed.to_toml().contains("generated_by"));
+        assert_eq!(Record::from_toml(&unnamed.to_toml()).unwrap(), unnamed);
+
+        let by = |version: &str, local| Record {
+            generated_by: Some(GeneratedBy {
+                name: "comline/rust".into(),
+                version: Some(version.into()),
+                hash: None,
+                local,
+            }),
+            ..unnamed.clone()
+        };
+        let record = by("0.3.0", false);
+        let text = record.to_toml();
+        let table = "[generated_by]\nname = \"comline/rust\"\nversion = \"0.3.0\"\n\n";
+        assert!(text.contains(table), "{text}");
+        assert_eq!(Record::from_toml(&text).unwrap(), record);
+        assert!(by("0.3.0", true).to_toml().contains("\nlocal = true\n"));
+
+        assert_eq!(record.fingerprint(), by("0.4.0", false).fingerprint());
+        assert_eq!(record.hash, by("0.4.0", false).hash);
     }
 
     #[test]
