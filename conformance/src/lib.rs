@@ -16,6 +16,7 @@
 //! against it. See Proposals → How generators are built.
 
 pub mod harness;
+pub mod wire_names;
 
 use comline_codegen::validation::ValidateOnDecode;
 use comline_codegen::Mode;
