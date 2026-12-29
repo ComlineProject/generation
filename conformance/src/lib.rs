@@ -853,12 +853,13 @@ fn envelope_call3() -> Fixture {
     )
 }
 
-/// `comline.handshake@2` on `comline.call@3`, in the dictionary form with a parameter.
+/// `comline.handshake@2` on `comline.call@3`, in the dictionary form with a parameter,
+/// and an error, which [`facts_for`] has as one the function wasn't released with.
 fn handshake_2() -> Fixture {
     Fixture::one(
         "handshake_2",
         "conformance",
-        vec![FrozenUnit::Protocol(unit_items::Protocol {
+        vec![error(0, "Away"), FrozenUnit::Protocol(unit_items::Protocol {
             docstring: "Checks compatibility by facts".to_string(),
             parameters: vec![
                 FrozenUnit::Property {
@@ -875,7 +876,7 @@ fn handshake_2() -> Fixture {
             ],
             name: "Chat".to_string(),
             functions: vec![
-                function("send", vec![arg("text", PrimitiveType::U32)], Some("u32"), vec![]),
+                function("send", vec![arg("text", PrimitiveType::U32)], Some("u32"), vec![0]),
                 function("leave", vec![], None, vec![]),
             ],
             span: (0, 0),
@@ -887,11 +888,14 @@ fn handshake_2() -> Fixture {
 /// what `comline generation` supplies for a package that needs them. Here the
 /// numbers run backwards from the declaration order, so a golden shows them
 /// apart from positions; the hashes are fixed stand-ins, and an identity one
-/// that ends in its number. The namespaces are
+/// that ends in its number. Every error a function throws is one it wasn't
+/// released with, so a golden shows how those are listed. The namespaces are
 /// spelled as core's are, `::`-joined (`chat::admin`), where the schemas'
 /// are `/`-joined (`chat/admin`) as the CLI builds them from the paths.
 pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> comline_codegen::facts::PackageFacts {
-    use comline_codegen::facts::{WireEntryFacts, FunctionFacts, PackageFacts, ProtocolFacts};
+    use comline_codegen::facts::{
+        AddedFacts, AdditionFacts, FunctionFacts, PackageFacts, ProtocolFacts, WireEntryFacts,
+    };
     let mut protocols = vec![];
     let mut wire_entries: Vec<WireEntryFacts> = vec![];
     let mut add = |kind: &str, name: &str, params: std::collections::BTreeMap<String, String>| {
@@ -908,15 +912,35 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
             add("envelope", &comline_codegen::connections::envelope_name(parameters), Default::default());
             let handshake = comline_codegen::connections::handshake_value(parameters);
             add("handshake", &handshake.name, handshake.wire_params());
-            let names: Vec<&str> = functions
+            let functions: Vec<&unit_items::Function> = functions
                 .iter()
                 .filter_map(|f| match f {
-                    FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.as_str()),
+                    FrozenUnit::Function(function) => Some(function),
                     _ => None,
                 })
                 .collect();
-            let count = names.len() as u16;
+            let count = functions.len() as u16;
+            let numbered = || functions.iter().enumerate().map(|(i, f)| (count - 1 - i as u16, *f));
             let namespace = namespace.replace('/', "::");
+            let mut additions = vec![];
+            for unit in units {
+                let FrozenUnit::Error(unit_items::Error { ordinal, name, .. }) = unit else { continue };
+                let mut throwing: Vec<u16> =
+                    numbered().filter(|(_, f)| f.throws.contains(ordinal)).map(|(number, _)| number).collect();
+                throwing.sort();
+                if !throwing.is_empty() {
+                    additions.push(AdditionFacts {
+                        path: format!("{namespace}::{name}"),
+                        place: format!("c3d4{ordinal:04x}").repeat(8),
+                        functions: throwing,
+                        added: vec![AddedFacts {
+                            name: name.clone(),
+                            number: u32::from(*ordinal),
+                            identity: format!("e5f6{ordinal:04x}").repeat(8),
+                        }],
+                    });
+                }
+            }
             protocols.push(ProtocolFacts {
                 path: format!("{namespace}::{name}"),
                 namespace,
@@ -925,17 +949,15 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
                 number,
                 identity: Some(format!("a1b2{number:04x}").repeat(8)),
                 shape_hash: "5a".repeat(32),
-                functions: names
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| (count - 1 - i as u16, f))
+                functions: numbered()
                     .map(|(number, f)| FunctionFacts {
-                        name: f.to_string(),
+                        name: f.name.clone(),
                         since: "0.1.0".to_string(),
                         number,
                         identity: Some(format!("f1e2{number:04x}").repeat(8)),
                     })
                     .collect(),
+                additions,
             });
             number += 1;
         }
