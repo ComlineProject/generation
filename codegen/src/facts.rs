@@ -58,9 +58,16 @@ pub struct ProtocolFacts {
     pub line: String,
     /// Its wire number, unique in the package.
     pub number: u16,
+    /// What the number stands for: blake3, hex. `None` in the facts of a
+    /// `comline` from before there were any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// blake3, hex, of its wire shape.
     pub shape_hash: String,
     pub functions: Vec<FunctionFacts>,
+    /// What its functions' calls carry that they weren't released with, by path.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additions: Vec<AdditionFacts>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +77,34 @@ pub struct FunctionFacts {
     pub since: String,
     /// Its wire number, unique in its protocol.
     pub number: u16,
+    /// What the number stands for, as [`ProtocolFacts::identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
+/// The numbers added at one place in a protocol's calls: an enum's variants, or
+/// an error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdditionFacts {
+    /// The path of the enum or the error.
+    pub path: String,
+    /// Which place it is, in every version: blake3, hex.
+    pub place: String,
+    /// The numbers of the functions whose calls carry it, ascending.
+    pub functions: Vec<u16>,
+    /// Ascending by number.
+    pub added: Vec<AddedFacts>,
+}
+
+/// A number of an [`AdditionFacts`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedFacts {
+    /// The variant's or the error's name.
+    pub name: String,
+    /// The variant's position, or the error's ordinal.
+    pub number: u32,
+    /// What the number stands for, as [`ProtocolFacts::identity`].
+    pub identity: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -429,7 +464,7 @@ pub fn hello(req: &GenerateRequest, connection: &PackageConnection) -> Result<(V
             name: p.name.clone(),
             number: p.number,
             line: p.line.clone(),
-            functions: p.functions.clone(),
+            functions: p.functions.iter().map(|f| (f.name.clone(), f.number)).collect(),
         })
         .collect();
     Ok((parts.assemble_all(), protocols))
@@ -445,36 +480,99 @@ pub struct HelloEntry {
     pub name: String,
     /// Its wire number, unique in the package.
     pub number: u16,
+    /// What the number stands for: the first 4 bytes of the facts' identity.
+    pub identity: [u8; 4],
     /// The release it last broke at, as the facts spell it.
     pub line: String,
     /// [`line`](Self::line) as `(major, minor, patch)`.
     pub release: (u32, u32, u32),
     /// The first 16 bytes of its shape hash.
     pub shape_hash: [u8; 16],
-    /// Each function's name and wire number, in declaration order.
-    pub functions: Vec<(String, u16)>,
+    /// Its functions, in declaration order.
+    pub functions: Vec<HelloFunction>,
+    /// What their calls carry that they weren't released with, ascending by
+    /// place.
+    pub additions: Vec<HelloAddition>,
     /// Which side implements it (`@provider`).
     pub provider: Provider,
 }
 
+/// A function of a [`HelloEntry`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloFunction {
+    pub name: String,
+    /// Its wire number, unique in its protocol.
+    pub number: u16,
+    /// What the number stands for: the first 4 bytes of the facts' identity.
+    pub identity: [u8; 4],
+}
+
+/// The numbers added at one place in a [`HelloEntry`]'s calls: an enum's
+/// variants, or an error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloAddition {
+    /// The path of the enum or the error.
+    pub path: String,
+    /// Which place it is: the first 4 bytes of the facts' place.
+    pub place: [u8; 4],
+    /// The numbers of the functions whose calls carry it, ascending.
+    pub functions: Vec<u16>,
+    /// Ascending by number.
+    pub added: Vec<HelloAdded>,
+}
+
+/// A number of a [`HelloAddition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelloAdded {
+    /// The variant's or the error's name.
+    pub name: String,
+    /// The variant's position, or the error's ordinal.
+    pub number: u32,
+    /// What the number stands for: the first 4 bytes of the facts' identity.
+    pub identity: [u8; 4],
+}
+
+/// As generated code documents it: `` `api::Color` (`Blue` 2, `Black` 3) ``.
+impl std::fmt::Display for HelloAddition {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let added: Vec<_> = self.added.iter().map(|a| format!("`{}` {}", a.name, a.number)).collect();
+        write!(f, "`{}` ({})", self.path, added.join(", "))
+    }
+}
+
 impl HelloEntry {
-    /// The function numbers the Hello lists: ascending, once each.
-    pub fn function_numbers(&self) -> Vec<u16> {
-        let mut numbers: Vec<u16> = self.functions.iter().map(|(_, number)| *number).collect();
-        numbers.sort_unstable();
-        numbers.dedup();
-        numbers
+    /// The functions as the Hello lists them: ascending by number, once each.
+    pub fn listed(&self) -> Vec<&HelloFunction> {
+        let mut functions: Vec<&HelloFunction> = self.functions.iter().collect();
+        functions.sort_by_key(|f| f.number);
+        functions.dedup_by_key(|f| f.number);
+        functions
     }
 
     /// The entry as the Hello's protocol list carries it.
     pub fn encode(&self, out: &mut Vec<u8>) {
         varint(self.number as u32, out);
+        out.extend_from_slice(&self.identity);
         put_release(self.release, out);
         out.extend_from_slice(&self.shape_hash);
-        let functions = self.function_numbers();
+        let functions = self.listed();
         varint(functions.len() as u32, out);
         for f in functions {
-            varint(f as u32, out);
+            varint(f.number as u32, out);
+            out.extend_from_slice(&f.identity);
+        }
+        varint(self.additions.len() as u32, out);
+        for addition in &self.additions {
+            out.extend_from_slice(&addition.place);
+            varint(addition.functions.len() as u32, out);
+            for number in &addition.functions {
+                varint(*number as u32, out);
+            }
+            varint(addition.added.len() as u32, out);
+            for added in &addition.added {
+                varint(added.number, out);
+                out.extend_from_slice(&added.identity);
+            }
         }
     }
 }
@@ -517,8 +615,8 @@ pub struct PackageParts {
 /// protocols are [`protocols`](Self::protocols), one [`HelloEntry`] each.
 ///
 /// **Order.** A Hello is canonical: wire_entries ascending by kind then hash,
-/// protocols ascending by wire number, each protocol's function numbers
-/// ascending. [`wire_entries`](Self::wire_entries) and [`protocols`](Self::protocols)
+/// protocols ascending by wire number, each protocol's functions too.
+/// [`wire_entries`](Self::wire_entries) and [`protocols`](Self::protocols)
 /// are in that order already, and [`assemble`](Self::assemble) puts any subset
 /// of the entries in it, whichever order they are given. The order the
 /// protocols are provided or called in doesn't reach the wire.
@@ -594,7 +692,7 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
             facts.version
         )
     })?;
-    let package = hash128(id).ok_or_else(|| eyre!("package id `{id}` isn't 32 hex digits"))?;
+    let package = first_bytes(id).ok_or_else(|| eyre!("package id `{id}` isn't 32 hex digits"))?;
     let (package_version, pre) = version(&facts.version)
         .ok_or_else(|| eyre!("package version `{}` isn't `major.minor.patch[-pre]`", facts.version))?;
 
@@ -610,7 +708,7 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
             _ => continue,
         };
         if wanted {
-            let hash = hash128(&e.param_hash).ok_or_else(|| eyre!("wire entry `{}`'s hash isn't hex", e.name))?;
+            let hash = first_bytes(&e.param_hash).ok_or_else(|| eyre!("wire entry `{}`'s hash isn't hex", e.name))?;
             wire_entries.push(HelloWireEntry { kind, hash });
         }
     }
@@ -622,6 +720,15 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
         }
     }
 
+    let identity = |what: &str, identity: Option<&str>| {
+        let identity = identity.ok_or_else(|| {
+            eyre!(
+                "{runs}, and the package's facts don't say what the wire number of `{what}` stands for: the \
+                 `comline` they come from is older than this generator (update `comline`)"
+            )
+        })?;
+        first_bytes(identity).ok_or_else(|| eyre!("the identity of `{what}` isn't hex"))
+    };
     let mut protocols = vec![];
     for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
         // A dependency's protocol isn't on the connection, so not this
@@ -638,16 +745,41 @@ pub fn package_facts(req: &GenerateRequest, connection: &PackageConnection) -> R
             FrozenUnit::Function(unit_items::Function { name, .. }) => Some(name.clone()),
             _ => None,
         });
+        let functions = names.zip(addressing.checks.unwrap_or_default()).map(|(name, number)| {
+            let facts = p.functions.iter().find(|f| f.number == number);
+            let identity = identity(&format!("{}.{name}", p.path), facts.and_then(|f| f.identity.as_deref()))?;
+            Ok(HelloFunction { name, number, identity })
+        });
+        let addition = |a: &AdditionFacts| {
+            let added = a.added.iter().map(|added| {
+                let identity = identity(&format!("{} {}", a.path, added.name), Some(&added.identity))?;
+                Ok(HelloAdded { name: added.name.clone(), number: added.number, identity })
+            });
+            Ok(HelloAddition {
+                path: a.path.clone(),
+                place: identity(&a.path, Some(&a.place))?,
+                functions: a.functions.clone(),
+                added: added.collect::<Result<_>>()?,
+            })
+        };
+        let mut additions: Vec<HelloAddition> = p.additions.iter().map(addition).collect::<Result<_>>()?;
+        additions.sort_by_key(|a| a.place);
+        // Two places can begin with the same 4 bytes. A peer that has only one
+        // of them would have it compared with the other, so neither is listed.
+        let places: Vec<_> = additions.iter().map(|a| a.place).collect();
+        additions.retain(|a| places.iter().filter(|place| **place == a.place).count() == 1);
         let release = version(&p.line).map(|(r, _)| r).ok_or_else(|| eyre!("line `{}` isn't a release", p.line))?;
-        let shape_hash = hash128(&p.shape_hash).ok_or_else(|| eyre!("shape hash of `{}` isn't hex", p.path))?;
+        let shape_hash = first_bytes(&p.shape_hash).ok_or_else(|| eyre!("shape hash of `{}` isn't hex", p.path))?;
         protocols.push(HelloEntry {
             namespace: namespace.to_string(),
             name: name.to_string(),
             number: p.number,
+            identity: identity(&p.path, p.identity.as_deref())?,
             line: p.line.clone(),
             release,
             shape_hash,
-            functions: names.zip(addressing.checks.unwrap_or_default()).collect(),
+            functions: functions.collect::<Result<_>>()?,
+            additions,
             provider: Provider::of(parameters),
         });
     }
@@ -674,12 +806,13 @@ pub fn hello_parts(req: &GenerateRequest, connection: &PackageConnection) -> Res
     })
 }
 
-/// The first 16 bytes of a hex hash: `comline.handshake@2`'s 128-bit hashes.
-fn hash128(hex: &str) -> Option<[u8; 16]> {
-    if hex.len() < 32 || !hex.is_ascii() {
+/// The first bytes of a hex hash: `comline.handshake@2` has 16 of a hash and 4 of an
+/// identity.
+fn first_bytes<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    if hex.len() < 2 * N || !hex.is_ascii() {
         return None;
     }
-    let mut out = [0u8; 16];
+    let mut out = [0u8; N];
     for (i, byte) in out.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
     }
@@ -785,8 +918,15 @@ mod tests {
                     name: name.to_string(),
                     line: "1.0.0".into(),
                     number: 7 + i as u16,
+                    identity: Some("a1".repeat(32)),
                     shape_hash: "5a".repeat(32),
-                    functions: vec![FunctionFacts { name: "ping".into(), since: "1.0.0".into(), number: 3 }],
+                    functions: vec![FunctionFacts {
+                        name: "ping".into(),
+                        since: "1.0.0".into(),
+                        number: 3,
+                        identity: Some("f1".repeat(32)),
+                    }],
+                    additions: vec![],
                 })
                 .collect(),
             wire_entries: vec![
@@ -1016,10 +1156,11 @@ mod tests {
         let other = parts.protocols.iter().filter(|p| p.name == "Other");
         let subset = parts.assemble(other);
         assert!(subset.len() < bytes.len());
-        // One protocol: number 8, line 1.0.0, its shape hash, and function 3.
-        let mut entry = vec![1, 8, 1, 0, 0];
+        // One protocol: number 8 and its identity, line 1.0.0, its shape hash,
+        // function 3 with its own, and no additions.
+        let mut entry = vec![1, 8, 0xa1, 0xa1, 0xa1, 0xa1, 1, 0, 0];
         entry.extend([0x5a; 16]);
-        entry.extend([1, 3]);
+        entry.extend([1, 3, 0xf1, 0xf1, 0xf1, 0xf1, 0]);
         assert!(subset.ends_with(&entry), "{subset:?}");
 
         // The same refusals, in the same words.
@@ -1043,13 +1184,81 @@ mod tests {
         );
     }
 
+    /// Core lists them by path, the Hello by place.
+    #[test]
+    fn a_hello_lists_what_calls_gained_by_place() {
+        let addition = |path: &str, place: &str, functions: &[u16], added: &[(&str, u32, &str)]| AdditionFacts {
+            path: path.into(),
+            place: place.repeat(32 / (place.len() / 2)),
+            functions: functions.to_vec(),
+            added: added
+                .iter()
+                .map(|(name, number, identity)| AddedFacts {
+                    name: name.to_string(),
+                    number: *number,
+                    identity: identity.repeat(32),
+                })
+                .collect(),
+        };
+        let entry = |additions: Vec<AdditionFacts>| {
+            let mut req = request(&["Chat"]);
+            let mut facts = facts_of(&["Chat"]);
+            facts.protocols[0].additions = additions;
+            req.facts = Some(facts);
+            let connection = per_protocol_connection(&req).unwrap().unwrap();
+            hello_parts(&req, &connection).unwrap().protocols.remove(0)
+        };
+        let closed = addition("api::Closed", "c2", &[3], &[("Closed", 0, "e1")]);
+        let color = addition("api::Color", "c1", &[3, 200], &[("Blue", 2, "e2"), ("Black", 300, "e3")]);
+        let listed = entry(vec![closed.clone(), color.clone()]);
+        let paths: Vec<_> = listed.additions.iter().map(|a| a.path.as_str()).collect();
+        assert_eq!(paths, ["api::Color", "api::Closed"]);
+        assert_eq!(listed.additions[0].to_string(), "`api::Color` (`Blue` 2, `Black` 300)");
+        let mut out = vec![];
+        listed.encode(&mut out);
+        let mut expected = vec![2];
+        expected.extend([0xc1, 0xc1, 0xc1, 0xc1, 2, 3, 200, 1]);
+        expected.extend([2, 2, 0xe2, 0xe2, 0xe2, 0xe2, 172, 2, 0xe3, 0xe3, 0xe3, 0xe3]);
+        expected.extend([0xc2, 0xc2, 0xc2, 0xc2, 1, 3, 1, 0, 0xe1, 0xe1, 0xe1, 0xe1]);
+        assert!(out.ends_with(&expected), "{out:?}");
+
+        // Two that a Hello couldn't tell apart, beside one it can.
+        let other = addition("api::Kind", "c1c1c1c1ff", &[3], &[("Flat", 2, "e4")]);
+        let paths: Vec<_> = entry(vec![closed, color, other]).additions.into_iter().map(|a| a.path).collect();
+        assert_eq!(paths, ["api::Closed"]);
+    }
+
+    /// The facts of an older `comline` have no identities. A Hello can't be
+    /// written from them, and nothing else needs one.
+    #[test]
+    fn a_hello_needs_the_identities() {
+        let facts = facts_of(&["Chat"]);
+        let mut no_protocols = facts.clone();
+        no_protocols.protocols[0].identity = None;
+        let mut no_functions = facts.clone();
+        no_functions.protocols[0].functions[0].identity = None;
+        for (facts, of) in [(no_protocols, "`api::Chat`"), (no_functions, "`api::Chat.ping`")] {
+            let mut req = request(&["Chat"]);
+            // As a request from that `comline` decodes.
+            let sent = serde_json::to_value(&facts).unwrap();
+            req.facts = Some(serde_json::from_value(sent).unwrap());
+            let error = check(&req).unwrap_err().to_string();
+            assert!(error.contains(of) && error.contains("update `comline`"), "{error}");
+
+            let FrozenUnit::Protocol(chat) = &mut req.schemas[0].1[0] else { unreachable!() };
+            chat.parameters.retain(|p| !matches!(p, FrozenUnit::Property { name, .. } if name == "handshake"));
+            check(&req).unwrap();
+        }
+    }
+
     #[test]
     fn versions_and_hashes_parse() {
         assert_eq!(version("0.4.0-dev.2"), Some(((0, 4, 0), "dev.2")));
         assert_eq!(version("1.2.3"), Some(((1, 2, 3), "")));
         assert_eq!(version("1.2"), None);
-        assert_eq!(hash128(&"ab".repeat(32)), Some([0xab; 16]));
-        assert_eq!(hash128("ab"), None);
+        assert_eq!(first_bytes(&"ab".repeat(32)), Some([0xab; 16]));
+        assert_eq!(first_bytes("a1b2c3d4e5"), Some([0xa1, 0xb2, 0xc3, 0xd4]));
+        assert_eq!(first_bytes::<16>("ab"), None);
         let mut out = vec![];
         varint(300, &mut out);
         assert_eq!(out, [0xac, 0x02]);
