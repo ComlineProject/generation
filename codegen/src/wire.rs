@@ -29,7 +29,7 @@ use comline_core::package::config::ir::frozen::FrozenUnit as ConfigUnit;
 use comline_core::schema::ir::frozen::unit_items;
 use comline_core::schema::idl::annotations::HANDSHAKE_NONE;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
-use eyre::{bail, Result};
+use eyre::{bail, eyre, Result};
 
 /// The mappings a request carries, by canonical name.
 pub type WireEntries = BTreeMap<String, WireMapping>;
@@ -284,14 +284,25 @@ pub fn compares_per_protocol(wire: &WireEntries, name: &str) -> bool {
     fact(wire, WireKind::Handshake, name, SCHEMA_COMPARISON).as_deref() == Some("per_protocol")
 }
 
-/// The format a connection on the envelope `name` encodes with: one writing
-/// the envelope's grammar (JSON for `jsonrpc@1`), or the package's
-/// `wire_format` for an envelope that writes none.
-pub fn connection_format(wire: &WireEntries, wire_format: &str, name: &str) -> String {
-    match grammar(wire, WireKind::Envelope, name) {
-        Some(grammar) => format_writing(wire, &grammar).unwrap_or_else(|| canonical(wire_format)),
-        None => canonical(wire_format),
+/// The format a protocol or a connection on the envelope `name` encodes
+/// with, canonical: the package's `wire_format`, unless the envelope writes a
+/// grammar (JSON for `jsonrpc@1`) that format doesn't. Then it's one that does
+/// ([`format_writing`]), and an error when none does.
+pub fn connection_format(wire: &WireEntries, wire_format: &str, name: &str) -> Result<String> {
+    let wire_format = canonical(wire_format);
+    let Some(written) = grammar(wire, WireKind::Envelope, name) else {
+        return Ok(wire_format);
+    };
+    if grammar(wire, WireKind::Format, &wire_format).as_deref() == Some(written.as_str()) {
+        return Ok(wire_format);
     }
+    format_writing(wire, &written).ok_or_else(|| {
+        eyre!(
+            "the envelope `{}` writes its payloads as {written}, and no format the request maps writes {written}: \
+             map one in comline.toml",
+            canonical(name)
+        )
+    })
 }
 
 /// Whether the envelope `name` calls by a method's name.
@@ -632,8 +643,15 @@ mod tests {
     #[test]
     fn a_connections_format_writes_its_envelopes_grammar() {
         let official = official_for("rust");
-        assert_eq!(connection_format(&official, "comline.packed@1", "comline.call@2"), "comline.packed@1");
-        assert_eq!(connection_format(&official, "comline.packed@1", "jsonrpc"), "json@1");
+        let format = |wire: &WireEntries, own: &str, envelope: &str| connection_format(wire, own, envelope).unwrap();
+        assert_eq!(format(&official, "comline.packed@1", "comline.call@2"), "comline.packed@1");
+        assert_eq!(format(&official, "comline.packed@1", "jsonrpc"), "json@1");
+
+        // The package's own, where it writes JSON too (generation#119).
+        let acme_json = declared_with("com.acme.json@1", WireKind::Format, Some("json"), &[]);
+        let resolved = resolve("rust", official::units(), &[acme_json], &BTreeMap::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(format(&resolved, "com.acme.json@1", "jsonrpc"), "com.acme.json@1");
+        assert_eq!(format(&resolved, "comline.packed@1", "jsonrpc"), "json@1");
     }
 
     #[test]
