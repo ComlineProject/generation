@@ -886,7 +886,8 @@ fn handshake_2() -> Fixture {
 /// The facts a package's history would give `schemas` (`comline_core::compat`):
 /// what `comline generation` supplies for a package that needs them. Here the
 /// numbers run backwards from the declaration order, so a golden shows them
-/// apart from positions; the hashes are fixed stand-ins. The namespaces are
+/// apart from positions; the hashes are fixed stand-ins, and an identity one
+/// that ends in its number. The namespaces are
 /// spelled as core's are, `::`-joined (`chat::admin`), where the schemas'
 /// are `/`-joined (`chat/admin`) as the CLI builds them from the paths.
 pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> comline_codegen::facts::PackageFacts {
@@ -922,14 +923,17 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
                 name: name.clone(),
                 line: "0.1.0".to_string(),
                 number,
+                identity: Some(format!("a1b2{number:04x}").repeat(8)),
                 shape_hash: "5a".repeat(32),
                 functions: names
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| FunctionFacts {
+                    .map(|(i, f)| (count - 1 - i as u16, f))
+                    .map(|(number, f)| FunctionFacts {
                         name: f.to_string(),
                         since: "0.1.0".to_string(),
-                        number: count - 1 - i as u16,
+                        number,
+                        identity: Some(format!("f1e2{number:04x}").repeat(8)),
                     })
                     .collect(),
             });

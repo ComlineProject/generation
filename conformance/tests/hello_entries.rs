@@ -84,10 +84,11 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
         assert_eq!(parts.assemble_all(), bytes, "{name}");
         assert_eq!(parts.assemble(parts.protocols.iter().rev()), bytes, "{name}, given in reverse");
         // The same protocols, with what a generator writes beside the Hello.
+        let functions = |p: &facts::HelloEntry| p.functions.iter().map(|f| (f.name.clone(), f.number)).collect();
         let entries: Vec<_> = parts
             .protocols
             .iter()
-            .map(|p| (p.namespace.as_str(), p.name.as_str(), p.number, p.line.as_str(), p.functions.clone()))
+            .map(|p| (p.namespace.as_str(), p.name.as_str(), p.number, p.line.as_str(), functions(p)))
             .collect();
         let listed: Vec<_> = protocols
             .iter()
@@ -140,10 +141,13 @@ fn the_subset_fixture_has_two_applications_with_a_protocol_per_side() {
         ]
     );
     // The facts number functions backwards from their positions; the Hello
-    // lists their numbers ascending, and a generator keeps the names.
+    // lists them ascending, and a generator keeps the names.
     let chat = &parts.protocols[0];
-    assert_eq!(chat.functions, [("send".to_string(), 1), ("leave".to_string(), 0)]);
-    assert_eq!(chat.function_numbers(), [0, 1]);
+    assert_eq!(chat.identity, [0xa1, 0xb2, 0, 0]);
+    let send = facts::HelloFunction { name: "send".into(), number: 1, identity: [0xf1, 0xe2, 0, 1] };
+    let leave = facts::HelloFunction { name: "leave".into(), number: 0, identity: [0xf1, 0xe2, 0, 0] };
+    assert_eq!(chat.functions, [send.clone(), leave.clone()]);
+    assert_eq!(chat.listed(), [&leave, &send]);
 }
 
 #[test]
