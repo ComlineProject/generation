@@ -14,9 +14,8 @@ members = [
 # They depend on this workspace (`comline-codegen`, and `comline-conformance`'s
 # corpus and harness, with the goldens they check kept in their own repos),
 # and this workspace depends on neither.
-# The `lib-gen/{lua,luau,c,python}` stubs still use the old `comline::…` crate
-# path and are unwired — each becomes its own `comline-<lang>` repo when it
-# lands. See design/generation.md.
+# Any other language's generator is its own `comline-<lang>` repo too. See
+# design/generation.md.
 
 # Local iteration against a sibling `core` checkout — uncomment to build
 # `comline-core` from the working tree instead of the pinned git rev. Re-comment
