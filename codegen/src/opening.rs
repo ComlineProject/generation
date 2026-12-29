@@ -37,13 +37,17 @@ pub struct Opening<'r> {
     pub envelope: Entry<'r>,
     /// What values are encoded with: the package's wire format, unless the
     /// envelope writes a [`grammar`](Self::grammar) that format doesn't.
+    
     pub format: Entry<'r>,
+    
     /// `None` where no handshake runs (`@handshake = "none"`).
     pub handshake: Option<Entry<'r>>,
+    
     /// The grammar the envelope writes its payloads into (`json` for
     /// `jsonrpc@1`), which [`format`](Self::format) writes. `None` for an
     /// envelope that carries bytes, whose format is always the package's.
     pub grammar: Option<String>,
+    
     /// The handshake compares schemas per protocol, so it's built from the
     /// protocols each end provides and calls, and each call is checked
     /// against what it agreed ([`wire::compares_per_protocol`]).
@@ -94,9 +98,11 @@ fn entry<'r>(req: &'r GenerateRequest, kind: WireKind, name: &str) -> Result<Ent
             req.target.language
         )
     })?;
+    
     if let Some(declared) = mapping.kind.filter(|declared| *declared != kind) {
         bail!("`{name}` is used as {} and declared as {}", kind.as_str(), declared.as_str());
     }
+    
     Ok(Entry { name, mapping })
 }
 
@@ -126,13 +132,16 @@ mod tests {
                 },
             );
         };
+    
         let both = [("directions", "both"), ("protocol", "named")];
+        
         declare("com.acme.lines@1", WireKind::Envelope, None, &both);
         declare("com.acme.jsonlines@1", WireKind::Envelope, Some("json"), &both);
         declare("com.acme.tomllines@1", WireKind::Envelope, Some("toml"), &both);
         declare("com.acme.fastjson@1", WireKind::Format, Some("json"), &[]);
         declare("com.acme.codec@1", WireKind::Format, None, &[]);
         declare("com.acme.hello@1", WireKind::Handshake, None, &[(wire::SCHEMA_COMPARISON, "per_protocol")]);
+        
         GenerateRequest {
             mode: Mode::Code,
             schemas: vec![],
