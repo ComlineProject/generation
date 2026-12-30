@@ -260,3 +260,17 @@ fn a_function_is_one_idl_line() {
     let types = &files.iter().find(|f| f.path.to_str() == Some("types.html")).unwrap().contents;
     assert!(!types.contains("<th>Type</th><th></th>"), "an empty header");
 }
+
+/// The component's version is the one its release is tagged with; the linked
+/// renderer's also has the content hash `comline doc`'s cache needs.
+#[test]
+fn the_component_states_the_crates_version() {
+    let version = |register: fn(&mut comline_codegen::Registry)| {
+        let mut registry = comline_codegen::Registry::new();
+        register(&mut registry);
+        protocol::describe(&registry).renderers[0].version.clone()
+    };
+    let component = version(comline_doc_html::register_component);
+    assert_eq!(component, env!("CARGO_PKG_VERSION"));
+    assert!(version(comline_doc_html::register).starts_with(&format!("{component}+")));
+}

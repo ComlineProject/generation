@@ -14,7 +14,7 @@ use comline_codegen::doc_model::{DocModel, Type, Unit};
 
 fn golden() -> serde_json::Value {
     let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../doc-markdown/tests/golden/model.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docgen/doc-markdown/tests/golden/model.json");
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 

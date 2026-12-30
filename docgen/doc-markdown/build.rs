@@ -29,7 +29,7 @@ fn main() {
     }
     // The shared helpers the pages are built with, when the crate sits in
     // its repo (a git dependency keeps the whole checkout).
-    for shared in ["../codegen/src/doc_model.rs", "../codegen/src/protocol.rs"] {
+    for shared in ["../../codegen/src/doc_model.rs", "../../codegen/src/protocol.rs"] {
         let path = root.join(shared);
         if path.exists() {
             println!("cargo:rerun-if-changed={shared}");
