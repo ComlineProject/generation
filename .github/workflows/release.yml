@@ -1,0 +1,106 @@
+name: Release
+
+# On a pushed `doc-html-v<version>` tag: build the HTML documentation renderer
+# as a component, attest its files, and attach them to a DRAFT GitHub Release
+# for a human to publish. RELEASING.md has the steps, and what each archive
+# holds.
+#
+# A pull request that touches what the build depends on, and a manual run, only
+# build: the archives become a workflow artifact. Neither creates a release.
+
+on:
+  push:
+    tags: ["doc-html-v*"]
+  pull_request:
+    branches: ["master"]
+    paths:
+      - ".github/workflows/release.yml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "codegen/Cargo.toml"
+      - "docgen/doc-html/Cargo.toml"
+      - "rust-toolchain.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A release run is never cancelled by another.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Fails on a tag that isn't the package's version. It also runs what it
+  # packaged, so nothing below publishes a renderer that doesn't start.
+  build:
+    name: build
+    permissions:
+      contents: read
+    uses: ComlineProject/.github/.github/workflows/generator-build.yml@642384ae8ee2e8d822f2ca8faec8196a87261f71 # main, no release tag yet
+    with:
+      package: comline-doc-html
+      bin: comline-doc-html
+      component: comline/doc-html
+      manifest: docgen/doc-html/Cargo.toml
+      tag-prefix: doc-html-v
+
+  attest:
+    name: Attest
+    if: startsWith(github.ref, 'refs/tags/doc-html-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: comline-doc-html
+          path: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.json
+            dist/*.tar.gz
+            dist/*.tar.xz
+
+  release:
+    name: Draft release
+    if: startsWith(github.ref, 'refs/tags/doc-html-v')
+    needs: [build, attest]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: comline-doc-html
+          path: dist
+      - name: Checksums
+        working-directory: dist
+        run: |
+          # Each file against the checksum made where it was built, then all
+          # of them in one file.
+          for each in *.sha256; do sha256sum -c "$each"; done
+          sha256sum comline-doc-html.json comline-doc-html*.tar.gz comline-doc-html*.tar.xz > SHA256SUMS
+          cat SHA256SUMS
+      # A draft: a human reviews the assets and publishes it.
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          flags=()
+          case "${TAG#doc-html-v}" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$TAG" --draft --verify-tag --title "$TAG" --generate-notes "${flags[@]}" dist/*

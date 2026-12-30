@@ -25,3 +25,10 @@ members = [
 
 [profile.release]
 opt-level = 2
+
+# What a release builds: `release` with line tables, which go to the symbols
+# archive (.github/workflows/release.yml).
+[profile.dist]
+inherits = "release"
+debug = "line-tables-only"
+strip = "none"
