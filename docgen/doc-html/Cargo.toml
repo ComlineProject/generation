@@ -6,7 +6,7 @@ license = "GPL-3.0-only"
 description = "The official Comline HTML documentation renderer: a documentation model in, a static site out."
 
 [dependencies]
-comline-codegen = { path = "../codegen" }
+comline-codegen = { path = "../../codegen" }
 eyre = "0.6.8"
 serde_json = "1.0"
 # Doc text is Markdown. Pure Rust, so it builds for wasm32-wasip1; exact pin,
