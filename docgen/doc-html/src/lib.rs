@@ -109,6 +109,13 @@ pub fn register(registry: &mut Registry) {
     registry.register_renderer(RENDERER);
 }
 
+/// Register the HTML renderer as the component `comline/doc-html`, which
+/// states the version it's released as: the crate's alone. A component is
+/// known by its file's hash, so it needs no content hash in its version.
+pub fn register_component(registry: &mut Registry) {
+    registry.register_renderer(Renderer { version: env!("CARGO_PKG_VERSION"), ..RENDERER });
+}
+
 /// [`RENDERER`]'s entry point.
 pub fn render(req: &RenderRequest) -> Result<Vec<GeneratedFile>> {
     if !MODEL_VERSIONS.contains(&req.model_version) {

@@ -158,10 +158,45 @@ pub fn is_official(manifest: &Manifest) -> bool {
     own.is_some() && manifest.repository == own
 }
 
-/// The repository that releases `name`, when it's one of Comline's own names.
+/// The repository that releases `name`, when it's one of Comline's own names: a
+/// language's own for its generator, and `generation` for the documentation
+/// renderers, `comline/doc-...`.
 pub fn own_repository(name: &Name) -> Option<String> {
     let short = name.as_str().strip_prefix("comline/")?;
-    Some(format!("{}/comline-{short}", own_repositories()))
+    let repository = match own_renderer(name) {
+        Some(_) => "generation".to_string(),
+        None => format!("comline-{short}"),
+    };
+    Some(format!("{}/{repository}", own_repositories()))
+}
+
+/// What `name`'s release tags have before the version. A repository that
+/// releases a generator has one component, and `generation` has several, so
+/// Comline's own renderers have their name in the tag: `doc-html-v`.
+pub fn release_tag(name: &Name) -> String {
+    match own_renderer(name) {
+        Some(short) => format!("{short}-v"),
+        None => "generator-v".to_string(),
+    }
+}
+
+/// What the files of `name`'s releases are called, before the extension:
+/// `comline-gen-rust`, `comline-doc-html`.
+pub fn release_file(name: &Name) -> String {
+    match own_renderer(name) {
+        Some(short) => format!("comline-{short}"),
+        None => {
+            let short = name.as_str().rsplit('/').next().unwrap_or_default();
+            format!("comline-gen-{short}")
+        }
+    }
+}
+
+/// `doc-html` for `comline/doc-html`: the name of one of Comline's own
+/// documentation renderers.
+fn own_renderer(name: &Name) -> Option<&str> {
+    let short = name.as_str().strip_prefix("comline/")?;
+    short.starts_with("doc-").then_some(short)
 }
 
 /// Where Comline's own repositories are. The tests have them on this machine: a
@@ -207,6 +242,36 @@ fn file_from(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_is_found_by_the_components_name() {
+        let release = |name: &str| {
+            let name = name.parse().unwrap();
+            let repository = own_repository(&name);
+            let repository = repository.map(|r| r.rsplit('/').next().unwrap().to_string());
+            (repository, release_tag(&name), release_file(&name))
+        };
+        let is = |repository: Option<&str>, tag: &str, file: &str| {
+            (
+                repository.map(String::from),
+                tag.to_string(),
+                file.to_string(),
+            )
+        };
+        assert_eq!(
+            release("comline/rust"),
+            is(Some("comline-rust"), "generator-v", "comline-gen-rust")
+        );
+        assert_eq!(
+            release("comline/doc-html"),
+            is(Some("generation"), "doc-html-v", "comline-doc-html")
+        );
+        // Only Comline's own: anyone else's repository has one component.
+        assert_eq!(
+            release("acme/doc-html"),
+            is(None, "generator-v", "comline-gen-doc-html")
+        );
+    }
 
     #[test]
     fn the_file_is_the_users_own_unless_it_is_named() {
