@@ -25,6 +25,7 @@ pub mod naming;
 pub mod opening;
 pub mod protocol;
 pub mod request;
+pub mod sets;
 pub mod stdlib;
 pub mod symbols;
 pub mod targets;
@@ -415,6 +416,7 @@ mod tests {
             dependencies: vec![],
             provenance: Default::default(),
             linked: Default::default(),
+            connection_sets: vec![],
         };
         assert!(req("1.81").at_least("1.81.0"));
         assert!(req("1.90.0").at_least("1.81.0"));

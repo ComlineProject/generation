@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 
 // Crate Uses
 use crate::connections::{self, PackageConnection, Provider};
-use crate::protocol::{WireMapping, GenerateRequest, Packages};
+use crate::protocol::{ConnectionSet, WireMapping, GenerateRequest, Packages};
+use crate::sets;
 
 // External Uses
 use comline_core::wire::WireKind;
@@ -45,6 +46,23 @@ pub struct PackageFacts {
     /// The package's own protocols, in schema and declaration order.
     pub protocols: Vec<ProtocolFacts>,
     /// Every wire entry the protocols use, by kind then name.
+    pub wire_entries: Vec<WireEntryFacts>,
+    /// Its connection sets, by name, each with what its protocols are on its
+    /// wire. Empty for a package without any, for a built version, which doesn't
+    /// record them (core#302), and in the facts of a `comline` from before them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connection_sets: Vec<ConnectionSetFacts>,
+}
+
+/// What a package provides on the connection of one of its sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionSetFacts {
+    pub name: String,
+    /// Its protocols. Their numbers, lines and identities are the package's;
+    /// their shape hashes, their functions' identities and their additions are
+    /// of the set's wire.
+    pub protocols: Vec<ProtocolFacts>,
+    /// The set's own.
     pub wire_entries: Vec<WireEntryFacts>,
 }
 
@@ -146,9 +164,11 @@ pub fn needed(schemas: &[(String, Vec<FrozenUnit>)], wire: &BTreeMap<String, Wir
 }
 
 /// [`needed`] for the request: its dependencies' protocols aren't the
-/// package's to number, so they don't need its facts.
+/// package's to number, so they don't need its facts. A connection set always
+/// does: core only lets one have an envelope that calls by number and a
+/// handshake that compares per protocol.
 pub fn needed_in(req: &GenerateRequest) -> bool {
-    needed_among(&req.schemas, req.packages(), &req.wire)
+    !req.connection_sets.is_empty() || needed_among(&req.schemas, req.packages(), &req.wire)
 }
 
 fn needed_among(
@@ -330,13 +350,22 @@ fn missing(
 /// Only the protocols the package reaches ([`connections::reached`]) are
 /// checked: a dependency's isn't on its connection, so it has no numbers to
 /// find and no handshake to run.
+///
+/// A connection set's members are checked on its wire, not on the package's,
+/// which nothing need run on then.
 pub fn check(req: &GenerateRequest) -> Result<()> {
     if !needed_in(req) {
         return Ok(());
     }
+    for set in &req.connection_sets {
+        check_set(req, set).map_err(|e| eyre!("connection set `{}`: {e}", set.name))?;
+    }
     let mut problems = vec![];
     for (namespace, name, parameters, functions) in connections::protocols(&req.schemas) {
         if !connections::reached(req.packages(), namespace, name) || !needed_by(&req.wire, parameters) {
+            continue;
+        }
+        if req.connection_sets.iter().any(|set| sets::member(set, namespace, name).is_some()) {
             continue;
         }
         if let Err(e) = addressing(req, namespace, name, parameters, functions) {
@@ -357,16 +386,56 @@ pub fn check(req: &GenerateRequest) -> Result<()> {
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
+    if !req.connection_sets.is_empty() {
+        return Ok(());
+    }
     if let Some(connection) = per_protocol_connection(req)? {
         package_facts(req, &connection)?;
     }
     Ok(())
 }
 
+/// [`check`] for one of the request's connection sets.
+fn check_set(req: &GenerateRequest, set: &ConnectionSet) -> Result<()> {
+    for m in &set.members {
+        let declared = connections::protocols(&req.schemas).any(|(namespace, name, _, _)| {
+            connections::reached(req.packages(), namespace, name)
+                && name == m.name
+                && canonical_namespace(namespace) == canonical_namespace(&m.namespace)
+        });
+        if !declared {
+            bail!("the package declares no protocol `{}::{}`, which the set has", m.namespace, m.name);
+        }
+    }
+    if let Some(facts) = &req.facts {
+        if !facts.connection_sets.iter().any(|s| s.name == set.name) {
+            bail!(
+                "the request's facts have none for it, and its handshake compares the protocols on its own wire: \
+                 the `comline` they come from is older than this generator (update `comline`)"
+            );
+        }
+    }
+    let on_set = req.on_set(set);
+    check(&on_set)?;
+    if per_protocol_connection(&on_set)?.is_none() {
+        bail!(
+            "it runs on no connection whose handshake compares schemas per protocol, which a set needs (its envelope \
+             is `{}`)",
+            set.envelope
+        );
+    }
+    Ok(())
+}
+
 /// The package's connection when its handshake compares schemas per
 /// protocol (`comline.handshake@2`); `Err` when some protocol runs such a handshake
-/// but the protocols on a connection don't share one.
+/// but the protocols on a connection don't share one, or when the package has
+/// connection sets, which share none: ask this of each set's request
+/// ([`sets::of`]).
 pub fn per_protocol_connection(req: &GenerateRequest) -> Result<Option<PackageConnection>> {
+    if !req.connection_sets.is_empty() {
+        bail!("the package has connection sets, so there's no one connection for all of its protocols");
+    }
     let runs = connections::protocols(&req.schemas).find(|(namespace, name, parameters, _)| {
         connections::reached(req.packages(), namespace, name)
             && per_protocol(&req.wire, parameters)
@@ -894,6 +963,7 @@ mod tests {
             dependencies: vec!["localdeps".into()],
             provenance: BTreeMap::new(),
             linked: Default::default(),
+            connection_sets: vec![],
         }
     }
 
@@ -934,6 +1004,7 @@ mod tests {
                 wire_entry("envelope", ENVELOPE_CALL3),
                 wire_entry("handshake", HANDSHAKE_2),
             ],
+            connection_sets: vec![],
         }
     }
 

@@ -19,6 +19,11 @@
 //! of each of the package's schemas and a hash of every file it wrote, so a
 //! package linking it can check it's current without generating it again.
 //!
+//! A package's connection sets ([`crate::sets`]) are no part of it: a consumer
+//! gets the package's schemas, which don't say them, so it couldn't expect the
+//! same fingerprint. A set changes a module of its own, not the types and
+//! protocols a consumer refers to.
+//!
 //! It only says that two packages differ, and in what. Which of them is
 //! right is the package's and its consumers' (core#348).
 
@@ -400,6 +405,7 @@ mod tests {
             dependencies: vec![],
             provenance: BTreeMap::new(),
             linked: BTreeMap::new(),
+            connection_sets: vec![],
         }
     }
 

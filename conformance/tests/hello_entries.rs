@@ -8,8 +8,8 @@
 
 use comline_codegen::connections::Provider;
 use comline_codegen::validation::ValidateOnDecode;
-use comline_codegen::{connections, facts, GenerateRequest, PackageMeta, TargetLanguage};
-use comline_conformance::{corpus, facts_for, Fixture};
+use comline_codegen::{connections, facts, sets, GenerateRequest, PackageMeta, TargetLanguage};
+use comline_conformance::{corpus, facts_with_sets, Fixture};
 use comline_core::schema::idl::annotations::DEFAULT_FORMAT;
 use comline_core::schema::ir::frozen::unit::FrozenUnit;
 use comline_core::schema::ir::frozen::unit_items;
@@ -33,6 +33,7 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
         dependencies,
         provenance: Default::default(),
         linked: Default::default(),
+        connection_sets: fx.connection_sets.clone(),
     };
     if facts::needed_in(&req) {
         let own: Vec<_> = fx
@@ -41,7 +42,7 @@ fn request(fx: &Fixture, language: &str) -> GenerateRequest {
             .filter(|(namespace, _)| !connections::is_dependency(req.packages(), namespace))
             .cloned()
             .collect();
-        req.facts = Some(facts_for(&own, wire_format));
+        req.facts = Some(facts_with_sets(&own, wire_format, &fx.connection_sets));
     }
     req
 }
@@ -54,9 +55,13 @@ fn hellos() -> Vec<(String, GenerateRequest, connections::PackageConnection)> {
         for language in ["rust", "typescript"] {
             let req = request(&fx, language);
             // A package whose protocols disagree on a connection has no Hello
-            // to build, and no generator emits one.
-            if let Ok(Some(connection)) = facts::per_protocol_connection(&req) {
-                out.push((format!("{} ({language})", fx.name), req, connection));
+            // to build, and no generator emits one. One with connection sets
+            // has one per set.
+            let Ok(connections) = sets::of(&req) else { continue };
+            for sets::Connection { set, request, .. } in connections {
+                let Ok(Some(connection)) = facts::per_protocol_connection(&request) else { continue };
+                let set = set.map(|s| format!(", {}", s.name)).unwrap_or_default();
+                out.push((format!("{} ({language}{set})", fx.name), request.into_owned(), connection));
             }
         }
     }
@@ -75,6 +80,9 @@ fn every_protocol_assembled_is_the_package_wide_hello_for_every_fixture() {
         "dependency_and_own_protocols (typescript)",
         "connections_subset (rust)",
         "connections_subset (typescript)",
+        "connection_sets (rust, admin)",
+        "connection_sets (typescript, public)",
+        "connection_sets_own_wire (rust, admin)",
     ] {
         assert!(names.contains(&expected), "{expected} has no Hello: {names:?}");
     }

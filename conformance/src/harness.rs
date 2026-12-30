@@ -101,6 +101,7 @@ fn options(fx: &Fixture) -> Options {
         validate_on_decode: fx.validate_on_decode,
         wire_format: fx.wire_format.map(str::to_string),
         async_api: fx.async_api,
+        connection_sets: fx.connection_sets.clone(),
         ..Default::default()
     }
 }
@@ -205,6 +206,7 @@ fn request_for(
                 .collect(),
             false => Default::default(),
         },
+        connection_sets: options.connection_sets.clone(),
     };
     // Only a package that needs them gets facts, as from `comline generation`:
     // the package's own, a dependency's protocols having their own package's.
@@ -214,7 +216,7 @@ fn request_for(
             .filter(|(namespace, _)| !connections::is_dependency(request.packages(), namespace))
             .cloned()
             .collect();
-        request.facts = Some(crate::facts_for(&own, &wire_format));
+        request.facts = Some(crate::facts_with_sets(&own, &wire_format, &options.connection_sets));
     }
     request
 }

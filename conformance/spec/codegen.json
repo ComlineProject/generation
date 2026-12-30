@@ -229,6 +229,13 @@
             "description": "`char`: one Unicode scalar value",
             "ladder": "codegen",
             "requires": "generates"
+        },
+        {
+            "id": "connection-sets",
+            "title": "connection sets",
+            "description": "`@connection = <set>`: each named set of protocols on a connection of its own, with the wire `connections` in `config.idp` gives it",
+            "ladder": "codegen",
+            "requires": "generates"
         }
     ]
 }

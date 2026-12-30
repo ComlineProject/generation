@@ -161,6 +161,7 @@ mod tests {
                     (name.to_string(), package)
                 })
                 .collect(),
+            connection_sets: vec![],
         }
     }
 

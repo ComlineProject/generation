@@ -18,7 +18,7 @@ use serde::Serialize;
 
 use crate::config::ResolvedTarget;
 use crate::facts::PackageFacts;
-use crate::protocol::{LinkedPackage, Provenance};
+use crate::protocol::{ConnectionSet, LinkedPackage, Provenance};
 use crate::{GenerateRequest, PackageMeta, TargetLanguage};
 
 /// The name a package's generated code goes by - a crate's, an npm
@@ -118,6 +118,9 @@ pub struct PackageVersion<'a> {
     /// The wire entries the package and its dependencies declare
     /// ([`wire_declarations`]).
     pub declared_wire: &'a [ConfigUnit],
+    /// Its connection sets: a compiled package's ([`crate::sets::live`]). None
+    /// for a built version, which doesn't record them (core#302).
+    pub connection_sets: &'a [ConnectionSet],
 }
 
 /// A request [`crate::wire::fill`] refused: a wire entry the package uses
@@ -176,6 +179,7 @@ pub fn request(
         dependencies: package.dependencies.to_vec(),
         provenance: package.provenance.clone(),
         linked,
+        connection_sets: package.connection_sets.to_vec(),
     };
     match crate::wire::fill(
         &mut request,
@@ -237,6 +241,7 @@ mod tests {
             dependencies: &dependencies,
             config: &config,
             declared_wire: &[],
+            connection_sets: &[],
         };
 
         let request = request(
@@ -270,6 +275,7 @@ mod tests {
             dependencies: &[],
             config: &[],
             declared_wire: &[],
+            connection_sets: &[],
         };
         let request = request(&package, &target(""), BTreeMap::new()).unwrap();
         assert_eq!(request.package.version, "0.3.0");

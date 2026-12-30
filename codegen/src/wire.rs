@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 // Crate Uses
 use crate::connections;
 use crate::protocol::{WireMapping, GenerateRequest};
+use crate::sets;
 
 // External Uses
 use comline_core::wire::{official, WireKind};
@@ -341,7 +342,17 @@ pub fn fill(
     declared: &[ConfigUnit],
     overrides: &BTreeMap<String, WireMapping>,
 ) -> Result<()> {
-    let used = used_as_declared(&req.schemas, &req.wire_format, official, declared);
+    // With connection sets, their wires, and the package's only for a protocol
+    // in none (a dependency's): a package-level `wire` nothing uses is no error.
+    let mut used = BTreeSet::new();
+    for set in &req.connection_sets {
+        let on_set = sets::members_on(&req.schemas, set);
+        used.extend(used_as_declared(&on_set, &set.format, official, declared));
+    }
+    let rest = sets::in_none(&req.schemas, &req.connection_sets);
+    if req.connection_sets.is_empty() || connections::protocols(&rest).next().is_some() {
+        used.extend(used_as_declared(&rest, &req.wire_format, official, declared));
+    }
     req.wire = resolve(&req.target.language, official, declared, overrides, &used)?;
     Ok(())
 }
