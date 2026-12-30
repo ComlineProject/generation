@@ -31,7 +31,7 @@ use comline_core::schema::ir::frozen::unit::FrozenUnit;
 
 use crate::config::DeclaredLang;
 use crate::features::{self, Options};
-use crate::protocol::{Packages, Provenance, WireMapping};
+use crate::protocol::{ConnectionSet, Packages, Provenance, WireMapping};
 use crate::versions::LangVersion;
 use crate::{Registry, Resolved, Unresolved};
 
@@ -322,6 +322,8 @@ pub struct Package<'a> {
     pub schemas: &'a [(String, Vec<FrozenUnit>)],
     /// Which package each schema came from, by the same namespace.
     pub provenance: &'a BTreeMap<String, Provenance>,
+    /// Its connection sets ([`crate::sets::live`]).
+    pub connection_sets: &'a [ConnectionSet],
 }
 
 /// What [`check_declared`] found.
@@ -368,6 +370,7 @@ pub fn check_declared(registry: &Registry, package: &Package) -> Findings {
         let options = Options {
             wire_format: Some(frozen::wire_format(package.config).to_string()),
             wire: wire.clone(),
+            connection_sets: package.connection_sets.to_vec(),
             ..Options::default()
         };
         if let Some(refusal) = unsupported(&d.language, &resolved, package.schemas, &options) {
@@ -383,9 +386,10 @@ pub fn check_declared(registry: &Registry, package: &Package) -> Findings {
     // JSON-RPC protocols on one connection whose bare method names a side
     // couldn't tell apart: no generator can emit them. A dependency's
     // protocols aren't on the package's connection.
-    for clash in crate::checks::method_name_clashes_among(
+    for clash in crate::checks::method_name_clashes_with(
         package.schemas,
         Packages::of(&[], package.provenance),
+        package.connection_sets,
         &wire,
     ) {
         findings

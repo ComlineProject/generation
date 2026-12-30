@@ -7,7 +7,7 @@ use std::path::Path;
 
 use comline_codegen::config::VersionSpec;
 use comline_codegen::facts::PackageFacts;
-use comline_codegen::protocol::Provenance;
+use comline_codegen::protocol::{ConnectionSet, Provenance};
 use comline_codegen::request::{self, PackageVersion};
 use comline_codegen::GenerateRequest;
 use comline_core::package::build::cas::objects::Commit;
@@ -44,6 +44,10 @@ pub struct Version {
     /// `wire.format` it was built with.
     pub config: Vec<ConfigUnit>,
 
+    /// Its connection sets: the working tree's. Empty for a built
+    /// version, which doesn't record them (core#302).
+    pub connection_sets: Vec<ConnectionSet>,
+
     /// Where its facts come from (`comline_core::compat`), for a package that
     /// needs them: a built version's, or the working tree's.
     pub facts: FactsSource,
@@ -66,6 +70,7 @@ impl Version {
             dependencies: &self.dependencies,
             config: &self.config,
             declared_wire,
+            connection_sets: &self.connection_sets,
         }
     }
 
@@ -105,6 +110,8 @@ pub struct WorkingTree<'a> {
     pub dependencies: &'a [String],
     pub provenance: &'a BTreeMap<String, Provenance>,
     pub config: &'a [ConfigUnit],
+    /// Its connection sets ([`comline_codegen::sets::live`]).
+    pub connection_sets: &'a [ConnectionSet],
 }
 
 /// Turn a [`VersionSpec`] into the concrete list of versions to generate.
@@ -132,6 +139,7 @@ pub fn expand_versions(
                 dependencies: live.dependencies.to_vec(),
                 provenance: live.provenance.clone(),
                 config: live.config.to_vec(),
+                connection_sets: live.connection_sets.to_vec(),
                 facts: FactsSource::WorkingTree,
             }])
         }
@@ -207,6 +215,7 @@ pub fn version_from_commit(
         dependencies,
         provenance,
         config,
+        connection_sets: vec![],
         facts: FactsSource::Commit(*hash),
     })
 }
@@ -259,6 +268,7 @@ mod tests {
             dependencies: &["net".to_string()],
             provenance: &provenance,
             config: &config,
+            connection_sets: &[],
         };
         let versions = expand_versions(&VersionSpec::Latest, dir.path(), &live).unwrap();
         assert_eq!(versions.len(), 1);
@@ -281,6 +291,7 @@ mod tests {
             dependencies: &[],
             provenance: &BTreeMap::new(),
             config: &[],
+            connection_sets: &[],
         };
         let error = expand_versions(&VersionSpec::All, dir.path(), &live)
             .err()

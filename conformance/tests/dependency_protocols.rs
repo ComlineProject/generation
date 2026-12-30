@@ -38,6 +38,7 @@ fn request(fx: &Fixture) -> GenerateRequest {
         dependencies,
         provenance: Default::default(),
         linked: Default::default(),
+        connection_sets: vec![],
     };
     if facts::needed_in(&req) {
         req.facts = Some(comline_conformance::facts_for(&own, "comline.packed@1"));

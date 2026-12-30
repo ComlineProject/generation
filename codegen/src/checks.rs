@@ -32,7 +32,7 @@ use comline_core::schema::ir::frozen::unit_items;
 
 use crate::connections;
 use crate::features::{self, State};
-use crate::protocol::{WireMapping, GenerateRequest, Packages};
+use crate::protocol::{ConnectionSet, WireMapping, GenerateRequest, Packages};
 use crate::Resolved;
 
 /// `async = true` on a package where no protocol runs on a connection, so the
@@ -110,7 +110,7 @@ pub fn method_name_clashes(
 /// reaches ([`connections::reached`]) take part, so a dependency's protocol
 /// that shares a function name with the package's own is no clash.
 pub fn method_name_clashes_in(request: &GenerateRequest) -> Vec<Diagnostic> {
-    method_name_clashes_among(&request.schemas, request.packages(), &request.wire)
+    clashes(connections::name_clashes_in(request))
 }
 
 /// [`method_name_clashes`] for a package with these `packages`.
@@ -119,7 +119,22 @@ pub fn method_name_clashes_among(
     packages: Packages<'_>,
     envelopes: &BTreeMap<String, WireMapping>,
 ) -> Vec<Diagnostic> {
-    connections::name_clashes_among(schemas, packages, envelopes)
+    clashes(connections::name_clashes_among(schemas, packages, envelopes))
+}
+
+/// [`method_name_clashes_among`] for a package with these connection `sets`:
+/// only protocols of one set share a connection.
+pub fn method_name_clashes_with(
+    schemas: &[(String, Vec<FrozenUnit>)],
+    packages: Packages<'_>,
+    sets: &[ConnectionSet],
+    envelopes: &BTreeMap<String, WireMapping>,
+) -> Vec<Diagnostic> {
+    clashes(connections::name_clashes_with(schemas, packages, sets, envelopes))
+}
+
+fn clashes(found: Vec<connections::NameClash>) -> Vec<Diagnostic> {
+    found
         .into_iter()
         .map(|clash| Diagnostic::new(METHOD_NAME_CLASH, clash.message()).with_unit(clash.second))
         .collect()
@@ -207,6 +222,10 @@ fn package_connection(
     request: &GenerateRequest,
     connections_doc: Option<&str>,
 ) -> Option<Diagnostic> {
+    // Each set has its own, and one that can't is refused (`facts::check`).
+    if !request.connection_sets.is_empty() {
+        return None;
+    }
     match connections::package_connection_among(&request.schemas, request.packages(), &request.wire) {
         Err(disagreement) => Some(
             Diagnostic::new(
@@ -396,6 +415,7 @@ mod tests {
             dependencies: vec![],
             provenance: Default::default(),
             linked: Default::default(),
+            connection_sets: vec![],
         }
     }
 

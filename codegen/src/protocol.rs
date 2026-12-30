@@ -278,6 +278,51 @@ pub struct GenerateRequest {
     /// predates the field.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub linked: BTreeMap<String, LinkedPackage>,
+    /// The package's named connection sets (`@connection`), by name: each runs
+    /// on a connection of its own, and there's none for the whole package
+    /// ([`crate::sets`]). Only a generator that supports
+    /// [`crate::features::Feature::ConnectionSets`] is sent them
+    /// ([`crate::sets::refusal`]). Empty for a package without any, and from a
+    /// sender that predates the field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connection_sets: Vec<ConnectionSet>,
+}
+
+/// A named set of protocols that runs on a connection of its own (core's
+/// `connection_sets::ConnectionSet`, on the wire). Each wire entry is the set's
+/// own, else the package's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionSet {
+    /// As `@connection` names it: lowercase `snake_case`. What's generated for
+    /// it is named `<name>_connection`, in the language's casing.
+    pub name: String,
+    /// Canonical, as [`GenerateRequest::wire_format`].
+    pub format: String,
+    /// Canonical.
+    pub envelope: String,
+    /// Its protocols, in schema and declaration order.
+    pub members: Vec<SetMember>,
+}
+
+/// A protocol of a [`ConnectionSet`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetMember {
+    /// The schema it's declared in, canonical (`chat::admin`).
+    pub namespace: String,
+    pub name: String,
+    /// The handshake it runs in the set. Its name and wire parameters are the
+    /// same for every member; its policies may not be.
+    pub handshake: SetHandshake,
+}
+
+/// A handshake with its parameters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetHandshake {
+    /// Canonical.
+    pub name: String,
+    /// Those that aren't at their default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
 
 /// A dependency generated as its own package, which the generated code
@@ -1240,6 +1285,7 @@ mod tests {
                     ir_hashes: BTreeMap::from([("geo".into(), u64::MAX)]),
                 },
             )]),
+            connection_sets: vec![],
         }
     }
 

@@ -18,6 +18,7 @@
 pub mod harness;
 pub mod wire_names;
 
+use comline_codegen::protocol::{ConnectionSet, SetHandshake, SetMember};
 use comline_codegen::validation::ValidateOnDecode;
 use comline_codegen::Mode;
 use comline_core::schema::ir::frozen::types::{Literal, PrimitiveType, TypeRef};
@@ -48,6 +49,9 @@ pub struct Fixture {
     /// Whether every dependency is linked as its own package rather than
     /// inlined.
     pub linked: bool,
+    /// The package's named connection sets, as core resolves them from
+    /// `@connection` and `config.idp`'s `connections`.
+    pub connection_sets: Vec<ConnectionSet>,
 }
 
 impl Fixture {
@@ -63,6 +67,7 @@ impl Fixture {
             wire_format: None,
             dependencies: vec![],
             linked: false,
+            connection_sets: vec![],
         }
     }
 
@@ -79,6 +84,7 @@ impl Fixture {
             wire_format: None,
             dependencies: vec![],
             linked: false,
+            connection_sets: vec![],
         }
     }
 
@@ -114,6 +120,34 @@ impl Fixture {
 
     fn with_format(mut self, format: &'static str) -> Self {
         self.wire_format = Some(format);
+        self
+    }
+
+    /// Puts the protocols each set names (`namespace::Protocol`) in it, on
+    /// `comline.call@3` and `comline.handshake@2` with the set's format.
+    fn with_sets(mut self, sets: &[(&str, &str, &[&str])]) -> Self {
+        self.connection_sets = sets
+            .iter()
+            .map(|(name, format, members)| ConnectionSet {
+                name: name.to_string(),
+                format: format.to_string(),
+                envelope: "comline.call@3".to_string(),
+                members: members
+                    .iter()
+                    .map(|path| {
+                        let (namespace, name) = path.rsplit_once("::").expect("a member is `namespace::Protocol`");
+                        SetMember {
+                            namespace: namespace.to_string(),
+                            name: name.to_string(),
+                            handshake: SetHandshake {
+                                name: "comline.handshake@2".to_string(),
+                                params: Default::default(),
+                            },
+                        }
+                    })
+                    .collect(),
+            })
+            .collect();
         self
     }
 }
@@ -168,6 +202,10 @@ pub fn corpus() -> Vec<Fixture> {
         // dependency, as core writes them (generation#176).
         dependency_imports(),
         linked_dependency(),
+        // Protocols in named connection sets: a connection per set, and none
+        // for the package (generation#161).
+        connection_sets(),
+        connection_sets_own_wire(),
     ]
 }
 
@@ -967,7 +1005,47 @@ pub fn facts_for(schemas: &[(String, Vec<FrozenUnit>)], wire_format: &str) -> co
         version: "0.1.0".to_string(),
         protocols,
         wire_entries,
+        connection_sets: vec![],
     }
+}
+
+/// [`facts_for`] a package with these connection `sets`: beside its own, each
+/// set's, with the numbers, line and protocol identities the package's history
+/// gave, as core keeps them. On a wire that isn't the package's, the shape
+/// hashes and the functions' identities are others, as they're of the wire too:
+/// here stand-ins that end the same.
+pub fn facts_with_sets(
+    schemas: &[(String, Vec<FrozenUnit>)],
+    wire_format: &str,
+    sets: &[ConnectionSet],
+) -> comline_codegen::facts::PackageFacts {
+    use comline_codegen::facts::ConnectionSetFacts;
+    let mut facts = facts_for(schemas, wire_format);
+    for set in sets {
+        let members = comline_codegen::sets::schemas_on(schemas, Default::default(), set);
+        let on_wire = facts_for(&members, &set.format);
+        let own_wire = !on_wire.wire_entries.iter().all(|e| facts.wire_entries.contains(e));
+        let mut protocols: Vec<_> = facts
+            .protocols
+            .iter()
+            .filter(|p| comline_codegen::sets::member(set, &p.namespace, &p.name).is_some())
+            .cloned()
+            .collect();
+        if own_wire {
+            for protocol in &mut protocols {
+                protocol.shape_hash = "6b".repeat(32);
+                for function in &mut protocol.functions {
+                    function.identity = Some(format!("0a1b{:04x}", function.number).repeat(8));
+                }
+            }
+        }
+        facts.connection_sets.push(ConnectionSetFacts {
+            name: set.name.clone(),
+            protocols,
+            wire_entries: on_wire.wire_entries,
+        });
+    }
+    facts
 }
 
 /// A package that uses only a dependency's types, where the dependency also
@@ -1160,6 +1238,32 @@ fn connections_subset() -> Fixture {
             ),
         ],
     )
+}
+
+/// [`connections_subset`] with its two applications in named sets, all on the
+/// package's wire: `public` has `Chat` and `Events`, `admin` has `Admin`,
+/// `Alerts` and `Chat` too, which is `@connection = [admin, public]`. So a
+/// connection each, `Chat` served on both, and none for the whole package.
+/// (`tests/connection_sets.rs` checks what every generator builds from.)
+fn connection_sets() -> Fixture {
+    Fixture { name: "connection_sets", ..connections_subset() }.with_sets(&[
+        (
+            "admin",
+            "comline.packed@1",
+            &["conformance::Chat", "conformance::admin::Admin", "conformance::admin::Alerts"],
+        ),
+        ("public", "comline.packed@1", &["conformance::Chat", "conformance::Events"]),
+    ])
+}
+
+/// [`connection_sets`] with a wire of `admin`'s own: `connections = { admin =
+/// { wire = { format = "json@1" } } }`, where the package's is
+/// `comline.packed@1`. `Chat`, in both, is encoded as each connection's format
+/// says, so its shape hash and its functions' identities differ between them.
+fn connection_sets_own_wire() -> Fixture {
+    let mut fixture = Fixture { name: "connection_sets_own_wire", ..connection_sets() };
+    fixture.connection_sets[0].format = "json@1".to_string();
+    fixture
 }
 
 /// The dependency `localdeps`'s one schema, `greeting`.

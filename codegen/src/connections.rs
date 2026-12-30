@@ -44,7 +44,7 @@
 //! ([`reached`]), so the package connection leaves them out: they're
 //! generated as types, but never addressed, checked or served on it.
 
-use crate::protocol::{WireMapping, GenerateRequest, Packages};
+use crate::protocol::{ConnectionSet, WireMapping, GenerateRequest, Packages};
 use std::collections::BTreeMap;
 
 use comline_core::wire::{official, WireKind};
@@ -288,7 +288,7 @@ pub fn check(
 /// [`reached`] take part, so a dependency's protocol that shares a function
 /// name with the package's own doesn't refuse it.
 pub fn check_in(req: &GenerateRequest) -> Result<()> {
-    check_among(&req.schemas, req.packages(), &req.wire)
+    refuse(bare_name_clashes_in(req))
 }
 
 /// [`check`] for a package with these `packages`.
@@ -297,7 +297,10 @@ pub fn check_among(
     packages: Packages<'_>,
     wire: &BTreeMap<String, WireMapping>,
 ) -> Result<()> {
-    let problems = bare_name_clashes_among(schemas, packages, wire);
+    refuse(bare_name_clashes_among(schemas, packages, wire))
+}
+
+fn refuse(problems: Vec<String>) -> Result<()> {
     if !problems.is_empty() {
         bail!("{}", problems.join("\n"));
     }
@@ -314,7 +317,7 @@ pub fn bare_name_clashes(
 
 /// [`bare_name_clashes`] for the request, as [`check_in`] counts them.
 pub fn bare_name_clashes_in(req: &GenerateRequest) -> Vec<String> {
-    bare_name_clashes_among(&req.schemas, req.packages(), &req.wire)
+    name_clashes_in(req).iter().map(NameClash::message).collect()
 }
 
 /// [`bare_name_clashes`] for a package with these `packages`.
@@ -373,7 +376,23 @@ pub fn name_clashes(
 
 /// [`name_clashes`] for the request, as [`check_in`] counts them.
 pub fn name_clashes_in(req: &GenerateRequest) -> Vec<NameClash> {
-    name_clashes_among(&req.schemas, req.packages(), &req.wire)
+    name_clashes_with(&req.schemas, req.packages(), &req.connection_sets, &req.wire)
+}
+
+/// [`name_clashes_among`] for a package with these connection `sets`: within
+/// each, on its wire, since protocols of two sets are never on one connection.
+pub fn name_clashes_with(
+    schemas: &[(String, Vec<FrozenUnit>)],
+    packages: Packages<'_>,
+    sets: &[ConnectionSet],
+    wire: &BTreeMap<String, WireMapping>,
+) -> Vec<NameClash> {
+    if sets.is_empty() {
+        return name_clashes_among(schemas, packages, wire);
+    }
+    sets.iter()
+        .flat_map(|set| name_clashes_among(&crate::sets::schemas_on(schemas, packages, set), packages, wire))
+        .collect()
 }
 
 /// [`name_clashes`] for a package with these `packages`: a protocol it

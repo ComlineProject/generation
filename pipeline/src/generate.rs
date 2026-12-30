@@ -16,14 +16,14 @@ use comline_codegen::described;
 use comline_codegen::docs::{self, Topic};
 use comline_codegen::fingerprint::{self, Fingerprint, Record, RECORD_FILE};
 use comline_codegen::protocol::{
-    self, Description, FileOut, Generated, Provenance, Request, Response,
+    self, ConnectionSet, Description, FileOut, Generated, Provenance, Request, Response,
 };
 use comline_codegen::program::Program;
 use comline_codegen::request::{self, Unmapped};
 use comline_codegen::targets::{self, Proven, TargetError};
 use comline_codegen::versions::LangVersion;
 use comline_codegen::{
-    checks, features, GenerateRequest, LinkedPackage, Mode, PackageSource, Registry, Resolved,
+    checks, features, sets, GenerateRequest, LinkedPackage, Mode, PackageSource, Registry, Resolved,
     Unresolved,
 };
 use comline_core::diagnostics::{Diagnostic, Severity};
@@ -501,6 +501,8 @@ fn generate_into(
     // which package each of them came from.
     let live_schemas = live_schemas(&context);
     let live_provenance = live_provenance(&context);
+    // Its named connection sets, which only a compile of the source knows.
+    let live_sets = sets::live(&context);
 
     // The names the package gives its dependencies, from that.
     let live_dependencies = request::dependency_names(&live_provenance);
@@ -687,9 +689,13 @@ fn generate_into(
             dependencies: &live_dependencies,
             provenance: &live_provenance,
             config: config_units,
+            connection_sets: &live_sets,
         };
         let versions = expand_versions(&t.versions, package_dir, &live)?;
         t.check_version_count(versions.len())?;
+        if let Some(warning) = without_their_sets(&live_sets, &versions) {
+            host.event(Event::Warning(format!("target `{}`: {warning}", t.language)));
+        }
 
         // Each dependency linked as its own package (`dependencies = "link"`):
         // the ones `comline.toml` points at, and the ones generated here.
@@ -892,6 +898,9 @@ fn generate_into(
                     // no mapping for is that same fact, so the table's refusal
                     // comes first, worded as the generator's own.
                     // An external one may describe itself without a table.
+                    if let Some(refusal) = sets::refusal(&t.language, &resolved, &request) {
+                        return Err(miette!("{who}: {refusal}"));
+                    }
                     if !resolved.generator.support.is_empty() {
                         let options = features::Options::of(&request);
                         if let Some(refusal) =
@@ -903,6 +912,11 @@ fn generate_into(
                     return Err(miette!("target `{}`: {error}", t.language));
                 }
             };
+            // A generator from before connection sets wouldn't refuse them: it
+            // would put every protocol on one connection.
+            if let Some(refusal) = sets::refusal(&t.language, &resolved, &request) {
+                return Err(miette!("{who}: {refusal}"));
+            }
             // Wire numbers and the rest of `comline.handshake@2`'s facts, from the
             // package's history: only for a package that needs them.
             request.facts = facts_for(package_dir, &context, &request, &gv.facts)
@@ -1444,6 +1458,25 @@ fn report(host: &mut dyn Host, language: &str, diagnostic: &Diagnostic) -> Resul
     Ok(())
 }
 
+/// What to say of the built ones of `versions` when the working tree has
+/// connection sets, `live`: a built version doesn't record whether it had them
+/// (core#302), so its protocols are generated on one connection.
+fn without_their_sets(live: &[ConnectionSet], versions: &[Version]) -> Option<String> {
+    let built: Vec<_> = versions
+        .iter()
+        .filter(|v| matches!(v.facts, FactsSource::Commit(_)))
+        .map(|v| format!("`{}`", v.package_version))
+        .collect();
+    if live.is_empty() || built.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "a built version doesn't record its connection sets (`@connection`) yet, so {} is generated with one \
+         connection for the whole package (https://github.com/ComlineProject/core/issues/302 tracks it)",
+        built.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,6 +1844,184 @@ mod tests {
         let (done, _) = generate(|info| info.versions.verified_up_to = "new".into());
         let refused = done.unwrap_err();
         assert!(refused.contains("generator `gen`: its description"), "{refused}");
+    }
+
+    /// [`package`], with a protocol in two connection sets and one in `admin`
+    /// alone, whose wire is its own.
+    fn package_with_sets(dir: &Path, comline_toml: &str) {
+        package(dir, comline_toml);
+        let config = format!(
+            "{CONFIG}wire = {{\n    format = \"comline.packed@1\"\n}}\n\
+             connections = {{ admin = {{ wire = {{ format = \"json@1\" }} }} }}\n"
+        );
+        std::fs::write(dir.join("config.idp"), config).unwrap();
+        std::fs::write(
+            dir.join("src/api.ids"),
+            "@connection = [admin, public]\nprotocol Chat {\n    function send(text: char[max 64]) -> bool;\n}\n\n\
+             @connection = admin\nprotocol Admin {\n    function kick(user: u32);\n}\n",
+        )
+        .unwrap();
+    }
+
+    /// A line per connection of the package: its set, its format, and each
+    /// protocol on it with the start of its shape hash.
+    fn per_connection(req: &GenerateRequest) -> eyre::Result<Vec<GeneratedFile>> {
+        comline_codegen::facts::check(req)?;
+        let connections = sets::of(req).map_err(|d| eyre::eyre!("{}", d.reason))?;
+        let line = |c: &sets::Connection| {
+            let facts = c.request.facts.as_ref().unwrap();
+            let on: Vec<_> =
+                facts.protocols.iter().map(|p| format!("{} {}", p.name, &p.shape_hash[..8])).collect();
+            let set = c.set.map_or("-", |s| s.name.as_str());
+            format!("{set} on {}: {}\n", c.request.wire_format, on.join(", "))
+        };
+        let contents = connections.iter().map(line).collect();
+        Ok(vec![GeneratedFile { path: "connections.rs".into(), contents }])
+    }
+
+    const SETS_SUPPORTED: features::SupportTable =
+        &[(features::Feature::ConnectionSets, features::Support::supported())];
+
+    /// `registry(generate)`, whose generator claims `support`.
+    fn claiming(generate: comline_codegen::GeneratorFn, support: features::SupportTable) -> Registry {
+        let mut claimed = Registry::new();
+        claimed.register(Generator {
+            language: "rust",
+            ext: "rs",
+            version: "0.1.0",
+            generate,
+            support,
+            docs: &[],
+            api_revision: 1,
+            parts: comline_codegen::fingerprint::no_parts,
+            versions: Versions {
+                floor: "1.70.0",
+                changes: &[],
+                verified_up_to: "1.99.0",
+                forward_compatible: true,
+            },
+        });
+        claimed
+    }
+
+    #[test]
+    fn a_generator_gets_the_packages_connection_sets_with_their_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package_with_sets(&app, "");
+        // Every other feature is claimed too: what isn't is refused.
+        let table: Vec<_> =
+            features::Feature::ALL.iter().map(|f| (*f, features::Support::supported())).collect();
+        let plan = generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &claiming(per_connection, table.leak()),
+            &mut Recorder::default(),
+        )
+        .unwrap();
+        let file = plan.files().find(|f| f.dest.ends_with("connections.rs")).unwrap();
+        let text = String::from_utf8(file.contents.clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let admin = lines[0].strip_prefix("admin on json@1: Chat ").expect(&text);
+        let public = lines[1].strip_prefix("public on comline.packed@1: Chat ").expect(&text);
+        assert!(admin.contains(", Admin "), "{text}");
+        assert!(!public.contains(", "), "{text}");
+        assert_ne!(admin[..8], public[..8], "`Chat` is compared on each connection's own format");
+    }
+
+    /// Built in or installed, one that doesn't say it knows of sets is never
+    /// sent them: it would put every protocol on one connection.
+    #[test]
+    fn a_generator_from_before_connection_sets_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package_with_sets(&app, "");
+        let error = generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &registry(per_connection),
+            &mut Recorder::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("doesn't support connection sets (connection-sets)"), "{error}");
+        assert!(error.contains("connection set `admin`") && error.contains("a newer version"), "{error}");
+
+        package_with_sets(&app, "[[generate.target]]\nlanguage = \"rust\"\ngenerator = \"gen\"\n");
+        let mut host = Recorder::default();
+        let error = generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &Registry::new(),
+            &mut host,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("generator `gen`: "), "{error}");
+        assert_eq!(host.generated, [], "it isn't run");
+    }
+
+    /// A package's build checks the languages it declares the same way.
+    #[test]
+    fn a_declared_language_has_to_support_the_packages_connection_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package_with_sets(&app, "");
+        let context = build::compile_package(&app).unwrap();
+        let config = context.config_frozen.as_ref().unwrap();
+        let (schemas, provenance) = (live_schemas(&context), live_provenance(&context));
+        let live = sets::live(&context);
+        let problems = |table: features::SupportTable, connection_sets: &[ConnectionSet]| {
+            let package = targets::Package {
+                config,
+                dependency_configs: &context.dependency_configs,
+                schemas: &schemas,
+                provenance: &provenance,
+                connection_sets,
+            };
+            targets::check_declared(&claiming(per_schema, table), &package).problems
+        };
+        let all = |without: Option<features::Feature>| -> features::SupportTable {
+            let claimed = features::Feature::ALL.iter().filter(|f| Some(**f) != without);
+            claimed.map(|f| (*f, features::Support::supported())).collect::<Vec<_>>().leak()
+        };
+        assert_eq!(problems(all(None), &live), [""; 0]);
+        let without = all(Some(features::Feature::ConnectionSets));
+        let [problem] = &problems(without, &live)[..] else { panic!("one problem") };
+        assert!(problem.contains("(connection-sets)") && problem.contains("connection set `admin`"), "{problem}");
+        assert_eq!(problems(without, &[]), [""; 0], "without sets it isn't asked for");
+    }
+
+    #[test]
+    fn a_built_version_is_said_to_be_without_its_sets() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        package_with_sets(&app, "[generate]\npackage_versions = \"all\"\n");
+        build(&app);
+        comline_core::package::build::release(&app, &Default::default()).unwrap();
+        let mut host = Recorder::default();
+        generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &claiming(per_schema, SETS_SUPPORTED),
+            &mut host,
+        )
+        .unwrap();
+        let warned = |host: &Recorder| host.events.iter().any(|e| e.contains("doesn't record its connection sets"));
+        assert!(warned(&host), "{:?}", host.events);
+
+        // The working tree has them.
+        package_with_sets(&app, "");
+        let mut host = Recorder::default();
+        generate_package(
+            Located::find(&app).unwrap(),
+            &Overrides::default(),
+            &claiming(per_schema, SETS_SUPPORTED),
+            &mut host,
+        )
+        .unwrap();
+        assert!(!warned(&host), "{:?}", host.events);
     }
 
     #[test]

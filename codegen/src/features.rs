@@ -69,6 +69,7 @@ pub enum Feature {
     FormatMsgPack,
     Bounds,
     Chars,
+    ConnectionSets,
 }
 
 impl Feature {
@@ -104,6 +105,7 @@ impl Feature {
         Feature::FormatMsgPack,
         Feature::Bounds,
         Feature::Chars,
+        Feature::ConnectionSets,
     ];
 
     /// The stable id: `unions`, `validate-on-decode`.
@@ -139,6 +141,7 @@ impl Feature {
             Feature::FormatMsgPack => "format-msgpack",
             Feature::Bounds => "bounds",
             Feature::Chars => "chars",
+            Feature::ConnectionSets => "connection-sets",
         }
     }
 
@@ -180,6 +183,7 @@ impl Feature {
             Feature::FormatMsgPack => "the `msgpack@1` format",
             Feature::Bounds => "bounds",
             Feature::Chars => "single characters",
+            Feature::ConnectionSets => "connection sets",
         }
     }
 
@@ -232,6 +236,10 @@ impl Feature {
                  or a depth limit (`@max_depth`): checked while decoding and encoding"
             }
             Feature::Chars => "`char`: one Unicode scalar value",
+            Feature::ConnectionSets => {
+                "`@connection = <set>`: each named set of protocols on a connection of its own, with the wire \
+                 `connections` in `config.idp` gives it"
+            }
         }
     }
 }
@@ -383,6 +391,8 @@ pub struct Options {
     pub async_api: bool,
     /// The mappings, for what their envelopes state.
     pub wire: BTreeMap<String, crate::protocol::WireMapping>,
+    /// The package's connection sets.
+    pub connection_sets: Vec<crate::protocol::ConnectionSet>,
 }
 
 impl Options {
@@ -395,6 +405,7 @@ impl Options {
             wire_format: Some(req.wire_format.clone()),
             async_api: req.async_api,
             wire: req.wire.clone(),
+            connection_sets: req.connection_sets.clone(),
         }
     }
 }
@@ -548,25 +559,33 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
                 }) => {
                     let owner = Owner::declared("protocol", name);
                     push(Feature::Protocols, owner.clone(), Some(*span));
-                    // Core has already applied the package's `wire.envelope`.
-                    if crate::connections::envelope(parameters).name == ENVELOPE_JSONRPC {
-                        push(Feature::EnvelopeJsonRpc, owner.clone(), Some(*span));
+                    // One in a connection set has the set's wire, below, and
+                    // not the package's, which may be used nowhere.
+                    let in_set = options
+                        .connection_sets
+                        .iter()
+                        .any(|set| crate::sets::member(set, namespace, name).is_some());
+                    if !in_set {
+                        // Core has already applied the package's `wire.envelope`.
+                        if crate::connections::envelope(parameters).name == ENVELOPE_JSONRPC {
+                            push(Feature::EnvelopeJsonRpc, owner.clone(), Some(*span));
+                        }
+                        let envelope = crate::connections::envelope_name(parameters);
+                        formatted |= !crate::wire::writes_json(&options.wire, &envelope);
+                        // Core has already applied the package's default here.
+                        if annotation(parameters, "handshake") == Some(HANDSHAKE_NONE) {
+                            push(Feature::HandshakeNone, owner.clone(), Some(*span));
+                        }
+                        if envelope == crate::facts::ENVELOPE_CALL3 {
+                            push(Feature::EnvelopeCall3, owner.clone(), Some(*span));
+                        }
+                        if crate::connections::handshake_name(parameters)
+                            == crate::facts::HANDSHAKE_2
+                        {
+                            push(Feature::Handshake2, owner.clone(), Some(*span));
+                        }
                     }
-                    let envelope = crate::connections::envelope_name(parameters);
-                    formatted |= !crate::wire::writes_json(&options.wire, &envelope);
-                    // Core has already applied the package's default here.
-                    if annotation(parameters, "handshake") == Some(HANDSHAKE_NONE) {
-                        push(Feature::HandshakeNone, owner.clone(), Some(*span));
-                    }
-                    if envelope == crate::facts::ENVELOPE_CALL3 {
-                        push(Feature::EnvelopeCall3, owner.clone(), Some(*span));
-                    }
-                    if crate::connections::handshake_name(parameters)
-                        == crate::facts::HANDSHAKE_2
-                    {
-                        push(Feature::Handshake2, owner.clone(), Some(*span));
-                    }
-                    if crate::connections::on_connection(schemas, parameters) {
+                    if in_set || crate::connections::on_connection(schemas, parameters) {
                         push(Feature::Connections, owner.clone(), Some(*span));
                         connections = true;
                     }
@@ -631,24 +650,44 @@ pub fn used(schemas: &[(String, Vec<FrozenUnit>)], options: &Options) -> Vec<Fea
             "the generation request (`validate_on_decode`)",
         );
     }
+    for set in &options.connection_sets {
+        let owner = format!("connection set `{}`", set.name);
+        option(Feature::ConnectionSets, &owner);
+        // Its wire.
+        if crate::wire::canonical(&set.envelope) == crate::facts::ENVELOPE_CALL3 {
+            option(Feature::EnvelopeCall3, &owner);
+        }
+        if set.members.iter().any(|m| m.handshake.name == crate::facts::HANDSHAKE_2) {
+            option(Feature::Handshake2, &owner);
+        }
+        if !crate::wire::writes_json(&options.wire, &set.envelope) {
+            if let Some(feature) = format_feature(&set.format) {
+                option(feature, &owner);
+            }
+        }
+    }
     // Only connection protocols have an async form.
     if connections && options.async_api {
         option(Feature::Async, "the generation request (`async`)");
     }
     if formatted {
         let format = options.wire_format.as_deref().unwrap_or(DEFAULT_FORMAT);
-        let feature = match format {
-            FORMAT_JSON => Some(Feature::FormatJson),
-            FORMAT_MSGPACK => Some(Feature::FormatMsgPack),
-            FORMAT_PACKED => Some(Feature::FormatPacked),
-            _ => None,
-        };
-        if let Some(feature) = feature {
+        if let Some(feature) = format_feature(format) {
             option(feature, "the package's `wire.format`");
         }
     }
 
     uses
+}
+
+/// The feature an official format is.
+fn format_feature(format: &str) -> Option<Feature> {
+    match format {
+        FORMAT_JSON => Some(Feature::FormatJson),
+        FORMAT_MSGPACK => Some(Feature::FormatMsgPack),
+        FORMAT_PACKED => Some(Feature::FormatPacked),
+        _ => None,
+    }
 }
 
 /// `span`, unless it's the `(0, 0)` of a unit frozen without one.
@@ -923,6 +962,14 @@ pub fn strip(
             schemas.to_vec(),
             Options {
                 async_api: false,
+                ..options.clone()
+            },
+        )),
+        // Every protocol back on the package's one connection.
+        Feature::ConnectionSets => Some((
+            schemas.to_vec(),
+            Options {
+                connection_sets: vec![],
                 ..options.clone()
             },
         )),
