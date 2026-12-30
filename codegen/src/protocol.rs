@@ -29,8 +29,10 @@
 //! [`Response::Error`] naming both sides. Both start their header fields
 //! first, and [`handle`] reads them before the body, so a mismatch is
 //! reported even when the body has a shape this side doesn't know. `Describe`
-//! carries no IR, so it's answered whatever its IR format: that's how a host
-//! learns which one a generator reads.
+//! and `Render` carry no IR, so they're answered whatever their IR format:
+//! that's how a host learns which one a generator reads, and why a renderer
+//! outlives a change of it. What a renderer reads is the documentation model,
+//! which has its own version ([`RenderRequest::model_version`]).
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -70,7 +72,8 @@ pub struct Request {
     /// The protocol version the sender speaks: [`PROTOCOL_VERSION`].
     pub protocol: u32,
     /// The IR format of every [`FrozenUnit`] in the body: [`IR_FORMAT`].
-    /// [`RequestBody::Describe`] has none, and is answered whatever this is.
+    /// [`RequestBody::Describe`] and [`RequestBody::Render`] have none, and are
+    /// answered whatever this is.
     pub ir_format: u32,
     pub body: RequestBody,
 }
@@ -501,7 +504,8 @@ pub struct Description {
     pub languages: Vec<LanguageInfo>,
     /// The protocol versions it accepts, `(min, max)` inclusive.
     pub protocols: (u32, u32),
-    /// The IR formats it accepts.
+    /// The IR formats it accepts. They say nothing of its renderers, which are
+    /// sent no IR.
     pub ir_formats: Vec<u32>,
     /// The documentation renderers it offers; empty for a program that only
     /// generates code (and for one that predates renderers).
@@ -697,15 +701,16 @@ struct Header {
     ir_format: u32,
 }
 
-/// A request that decodes only if it's a [`RequestBody::Describe`].
+/// A request that decodes only if its body carries no IR.
 #[derive(Deserialize)]
-struct DescribeRequest {
-    body: DescribeBody,
+struct RequestWithoutIr {
+    body: BodyWithoutIr,
 }
 
 #[derive(Deserialize)]
-enum DescribeBody {
+enum BodyWithoutIr {
     Describe,
+    Render(RenderRequest),
 }
 
 /// What [`Registry`] answers to [`RequestBody::Describe`].
@@ -737,13 +742,16 @@ pub fn respond(registry: &Registry, request: &[u8]) -> Response {
         ));
     }
     if header.ir_format != IR_FORMAT {
-        if let Ok(DescribeRequest { body: DescribeBody::Describe }) = decode(request) {
-            return Response::Describe(describe(registry));
-        }
-        return error(format!(
-            "the request carries IR format {}, and this generator reads IR format {IR_FORMAT}",
-            header.ir_format
-        ));
+        return match decode(request) {
+            Ok(RequestWithoutIr { body: BodyWithoutIr::Describe }) => {
+                Response::Describe(describe(registry))
+            }
+            Ok(RequestWithoutIr { body: BodyWithoutIr::Render(req) }) => render(registry, &req),
+            Err(_) => error(format!(
+                "the request carries IR format {}, and this generator reads IR format {IR_FORMAT}",
+                header.ir_format
+            )),
+        };
     }
     let request: Request = match decode(request) {
         Ok(request) => request,
@@ -870,7 +878,8 @@ fn listed<T: std::fmt::Display>(items: impl Iterator<Item = T>) -> String {
 
 /// Whether `description`, from the generator `name`, speaks this protocol
 /// version and reads this IR format: the checks a host makes before sending
-/// it anything else.
+/// it anything else. A program that generates no language is sent no IR, so
+/// its IR formats don't matter.
 pub fn check_description(name: &str, description: &Description) -> std::result::Result<(), String> {
     let (min, max) = description.protocols;
     if !(min..=max).contains(&PROTOCOL_VERSION) {
@@ -884,7 +893,7 @@ pub fn check_description(name: &str, description: &Description) -> std::result::
             },
         ));
     }
-    if !description.ir_formats.contains(&IR_FORMAT) {
+    if !description.languages.is_empty() && !description.ir_formats.contains(&IR_FORMAT) {
         return Err(format!(
             "generator `{name}` reads IR format {}, and this comline writes IR format {IR_FORMAT}",
             listed(description.ir_formats.iter()),
@@ -1552,6 +1561,39 @@ mod tests {
             };
             assert_eq!(answer(&request), Response::Describe(describe(&registry())));
         }
+    }
+
+    /// Neither the renderer nor the host minds: a render carries no IR.
+    #[test]
+    fn a_renderer_outlives_a_change_of_ir_format() {
+        for ir_format in [0, IR_FORMAT + 1] {
+            let request = Request {
+                ir_format,
+                ..Request::render(render_request("{}"))
+            };
+            let Response::Render(out) = answer(&request) else {
+                panic!("refused at IR format {ir_format}")
+            };
+            assert_eq!(out.files.len(), 1);
+        }
+        // The documentation model's version is still checked.
+        let mut newer = render_request("{}");
+        newer.model_version = 9;
+        let request = Request {
+            ir_format: IR_FORMAT + 1,
+            ..Request::render(newer)
+        };
+        assert!(message(answer(&request)).contains("documentation model 9"));
+
+        let mut other = describe(&registry());
+        other.ir_formats = vec![IR_FORMAT + 1];
+        assert!(check_description("gen", &other)
+            .unwrap_err()
+            .contains("reads IR format"));
+        other.languages.clear();
+        assert_eq!(check_description("gen", &other), Ok(()));
+        other.protocols = (PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 1);
+        assert!(check_description("gen", &other).is_err());
     }
 
     #[test]

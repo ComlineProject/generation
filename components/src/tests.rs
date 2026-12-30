@@ -447,6 +447,8 @@ fn a_renderer_is_the_default_for_its_formats() {
         version: "0.2.0".into(),
         sites: true,
     }];
+    // It's sent no IR, so it doesn't matter which one its build reads.
+    markdown.description.ir_formats = vec![IR_FORMAT + 1];
     store.install(markdown).unwrap();
     let builtin = Version::parse("0.1.0+abc").unwrap();
     let default = |format| store.default_renderer(format, Some(&builtin)).unwrap();
