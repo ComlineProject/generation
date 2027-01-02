@@ -108,7 +108,7 @@ fn loads_nothing_from_the_network() {
         }
         if file.path.extension().is_some_and(|e| e == "html") && file.path.parent() == Some(Path::new("")) {
             assert!(file.contents.contains("<link rel=\"stylesheet\" href=\"style.css\">"));
-            assert!(file.contents.contains("<script src=\"search.js\" data-root=\"\"></script>"));
+            assert!(file.contents.contains("<script src=\"search.js\"></script>"));
         }
     }
     let search = files.iter().find(|f| f.path.to_str() == Some("search.js")).unwrap();
