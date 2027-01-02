@@ -11,8 +11,8 @@ var INDEX = [
 /* comline-doc-html: client-side search over the index above. No network:
    the data is inlined, so it works from file:// too. */
 (function () {
-  var script = document.currentScript;
-  var root = (script && script.getAttribute("data-root")) || "";
+  // At the version's root, which the index's links are relative to.
+  var root = document.currentScript.src;
   var input = document.getElementById("search");
   var list = document.getElementById("results");
   if (!input || !list) return;
@@ -29,7 +29,7 @@ var INDEX = [
   function item(e) {
     var li = document.createElement("li");
     var a = document.createElement("a");
-    a.href = root + e.u;
+    a.href = new URL(e.u, root).href;
     var kind = document.createElement("span");
     kind.className = "kind";
     kind.textContent = e.k + " ";

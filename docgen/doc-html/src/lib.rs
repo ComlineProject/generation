@@ -284,7 +284,7 @@ impl Site<'_> {
         let root = &root[..root.len() - 1];
         let mut out = String::new();
         let body_attrs = match self.version {
-            Some(version) => format!(" data-page=\"{}\" data-version=\"{}\" data-root=\"{root}\"", esc(page), esc(version)),
+            Some(version) => format!(" data-page=\"{}\" data-version=\"{}\"", esc(page), esc(version)),
             None => String::new(),
         };
         let picker = match self.version {
@@ -322,7 +322,7 @@ impl Site<'_> {
         };
         let _ = write!(
             out,
-            "<main>\n{notes}{body}</main>\n</div>\n{versions}<script src=\"{root}search.js\" data-root=\"{root}\"></script>\n{}</body>\n</html>\n",
+            "<main>\n{notes}{body}</main>\n</div>\n{versions}<script src=\"{root}search.js\"></script>\n{}</body>\n</html>\n",
             theme_script()
         );
         out
