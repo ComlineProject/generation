@@ -1046,8 +1046,8 @@ fn wire_summary(out: &mut String, p: &ProtocolSummary) {
         })
         .collect();
     table(out, &["guarantee", "", "why", "accepted"], &rows);
-    if let Some(reason) = p.unverified_reason() {
-        let _ = writeln!(out, "<p>{}: &quot;{}&quot;</p>", code("@unverified"), esc(reason));
+    if let Some(reason) = p.waives_reason() {
+        let _ = writeln!(out, "<p>{}: &quot;{}&quot;</p>", code("@waives"), esc(reason));
     }
 }
 

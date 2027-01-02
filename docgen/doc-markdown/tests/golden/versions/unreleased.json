@@ -240,7 +240,7 @@
               "params": {},
               "source": "core_default"
             },
-            "unverified": false,
+            "waives": false,
             "guarantees": [
               {
                 "guarantee": "schema_agreement",

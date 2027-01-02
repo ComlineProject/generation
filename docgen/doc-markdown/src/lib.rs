@@ -732,8 +732,8 @@ fn wire_summary(out: &mut String, p: &ProtocolSummary) {
             cell(&row.causes)
         );
     }
-    if let Some(reason) = p.unverified_reason() {
-        let _ = writeln!(out, "\n`@unverified`: \"{reason}\"");
+    if let Some(reason) = p.waives_reason() {
+        let _ = writeln!(out, "\n`@waives`: \"{reason}\"");
     }
     out.push('\n');
 }

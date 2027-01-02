@@ -777,10 +777,11 @@ protocol Social {
 "#;
 
 fn validated_schemas() -> Vec<(String, Vec<FrozenUnit>)> {
-    use comline_core::package::stdlib;
+    use comline_core::package::embedded::STD;
     use comline_core::schema::ir::compiler::interpreter::incremental::IncrementalInterpreter;
     use comline_core::schema::ir::compiler::Compile;
-    let (_, std_validators) = stdlib::schemas()
+    let (_, std_validators) = STD
+        .schemas()
         .find(|(namespace, _)| namespace.join("/") == "std/validators")
         .expect("std ships validators");
     vec![
@@ -1291,7 +1292,7 @@ fn defaulted_protocol(name: &str) -> FrozenUnit {
     })
 }
 
-/// A protocol that runs no handshake, marked `@unverified` with the set core
+/// A protocol that runs no handshake, marked `@waives` with the set core
 /// freezes for it.
 fn handshake_none() -> Fixture {
     Fixture::one(
@@ -1305,10 +1306,10 @@ fn handshake_none() -> Fixture {
                     value: ConfigValue::Str("none".to_string()),
                 },
                 FrozenUnit::Property {
-                    name: "unverified".to_string(),
+                    name: "waives".to_string(),
                     value: ConfigValue::Str("the gateway predates Comline".to_string()),
                 },
-                FrozenUnit::Unverified(vec![
+                FrozenUnit::GivenUp(vec![
                     Guarantee::SchemaAgreement,
                     Guarantee::WireAgreement,
                 ]),

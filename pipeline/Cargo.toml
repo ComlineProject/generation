@@ -11,7 +11,7 @@ comline-codegen = { path = "../codegen", features = ["compiler"] }
 # dependency to its directory (`deps`): this crate reads a package on disk,
 # so unlike `comline-codegen` it doesn't build for wasm. Same rev as
 # `comline-codegen`'s, so a host has one `comline-core`.
-comline-core = { git = "https://github.com/ComlineProject/core", rev = "e79ddc46b1c17424a15a78f711786028fb69f55f", features = ["deps"] }
+comline-core = { git = "https://github.com/ComlineProject/core", rev = "6863b215225c3bba9fd429331bf8323ce1b7d1ea", features = ["deps"] }
 
 eyre = "0.6.8"
 miette = "7"
