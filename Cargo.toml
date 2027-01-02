@@ -8,18 +8,10 @@ members = [
     "docgen/doc-markdown",  # comline-doc-markdown — the official Markdown documentation renderer
     "docgen/doc-html",      # comline-doc-html — the official HTML documentation renderer
 ]
-# The per-language generators graduated to their own repos (rollout steps 4–5):
-# `codegen-typescript` → ComlineProject/comline-typescript,
-# `codegen-rust`       → ComlineProject/comline-rust.
-# They depend on this workspace (`comline-codegen`, and `comline-conformance`'s
-# corpus and harness, with the goldens they check kept in their own repos),
-# and this workspace depends on neither.
-# Any other language's generator is its own `comline-<lang>` repo too. See
-# design/generation.md.
 
 # Local iteration against a sibling `core` checkout — uncomment to build
-# `comline-core` from the working tree instead of the pinned git rev. Re-comment
-# before pushing; CI has no sibling checkout.
+# `comline-core` from the working tree instead of the pinned git rev.
+# Re-comment before pushing; CI has no sibling checkout.
 # [patch."https://github.com/ComlineProject/core"]
 # comline-core = { path = "../core/core" }
 
