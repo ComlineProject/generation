@@ -138,6 +138,7 @@ pub struct RenderOptions {
     /// plain text.
     #[serde(default)]
     pub links: BTreeMap<String, String>,
+
     /// Set when this render is one version of a multi-version site: the
     /// version's folder name (`0.2.0`, `0.3.0-dev.2`, `unreleased`). The
     /// output lands in `<site>/<version>/`, so the site's shared files are
@@ -145,11 +146,13 @@ pub struct RenderOptions {
     /// picker). Unset, the render is a site of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    
     /// Set for a site's index render: every documented version, oldest
     /// first. The output lands at the site's root, next to the version
     /// folders. The request's own `model` is the newest version's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub versions: Vec<SiteVersion>,
+    
     /// Plain-text notes for every page of this version: what its
     /// documentation lacks (a version built before headers were frozen has
     /// none, and built versions have no wire tables yet).
@@ -163,11 +166,14 @@ pub struct SiteVersion {
     /// Its folder name: the full version (`0.2.0`, `0.3.0-dev.2`), or
     /// `unreleased` for the working tree's changes since the last build.
     pub id: String,
+    
     /// The release it belongs to: itself for a release, the release a dev
     /// build leads to (`0.3.0` for `0.3.0-dev.2`), `unreleased` for the
     /// working tree. A picker groups by it.
     pub release: String,
+    
     pub kind: VersionKind,
+    
     /// Its documentation model as JSON, like [`RenderRequest::model`]. Its
     /// `changelog` holds what changed since the version before it in the
     /// list (none for the first), computed by core's rules.

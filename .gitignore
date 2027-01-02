@@ -13,10 +13,10 @@ target/
 # Jetbrains IDEA project settings
 .idea/
 
-# Development temporary directory
-__TEMP__/
-
 # TODO: This exclusion might be temporary, or the directory in this
 #       location might move to elsewhere
 # Development test data directory
 __TEST_DATA__/
+
+# Development temporary directory
+__TEMP__/
