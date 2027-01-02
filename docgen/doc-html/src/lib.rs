@@ -699,12 +699,12 @@ impl Site<'_> {
         if let Some(returns) = &f.returns {
             let _ = write!(out, "{}{}", idl(" -> "), self.ty_idl(page, returns));
         }
-        
+
         for (i, t) in f.throws.iter().enumerate() {
             out.push_str(&idl(if i == 0 { " ! " } else { ", " }));
             out.push_str(&self.ty_idl(page, t));
         }
-        
+
         out.push_str(&idl(";"));
         out
     }
@@ -716,7 +716,7 @@ impl Site<'_> {
             Type::Unit => idl("()"),
             Type::Named { name, target } => {
                 let name = format!("<span class=\"t\">{}</span>", esc(name));
-        
+
                 match target.as_ref().and_then(|t| self.link(page, t)) {
                     Some(url) => format!("<a href=\"{}\">{name}</a>", esc(&url)),
                     None => name,
@@ -757,11 +757,11 @@ impl Site<'_> {
             let to = if to == page { String::new() } else { relative(page, &to) };
             return Some(format!("{to}#{}", anchor(&target.name)));
         }
-        
+
         if let Some(base) = dependency_link(self.links, &target.package) {
             return Some(external_url(base, &target.schema, Some(&target.name)));
         }
-        
+
         // An unlinked dependency's page, when the package reaches the unit.
         let documented = self.model.dependencies.iter().any(|d| {
             d.package == target.package
@@ -819,7 +819,7 @@ impl Site<'_> {
         let entries = entries(log);
         for (title, severity) in [("Breaking", "major"), ("Added", "minor"), ("Changed", "patch")] {
             let list: Vec<&Entry> = entries.iter().filter(|e| e.severity == severity).collect();
-            
+
             if list.is_empty() { continue; }
 
             let _ = write!(body, "<{heading}>{title}</{heading}>\n<ul class=\"entries\">\n");
@@ -827,7 +827,7 @@ impl Site<'_> {
                 let href = unit_target(self.model, e, "html");
                 let _ = write!(body, "<li>{}</li>\n", entry_html(e, href.as_deref()));
             }
-            
+
             body.push_str("</ul>\n");
         }
     }
@@ -837,7 +837,7 @@ impl Site<'_> {
         let mut entries = vec![];
         for module in &self.model.modules {
             let page = page_of(&module.path);
-            
+
             for unit in Self::units(module) {
                 let name = unit.name().unwrap_or_default();
                 entries.push(serde_json::json!({
@@ -855,10 +855,10 @@ impl Site<'_> {
             let sep = if i + 1 == entries.len() { "" } else { "," };
             let _ = writeln!(out, "  {entry}{sep}");
         }
-        
+
         out.push_str("];\n");
         out.push_str(SEARCH);
-        
+
         out
     }
 }
