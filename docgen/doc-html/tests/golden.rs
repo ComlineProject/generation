@@ -67,6 +67,22 @@ fn dependency_types_link_to_their_docs() {
     assert!(api.contains("<a class=\"brand\" href=\"index.html\">shop</a>"), "{api}");
 }
 
+/// A protocol that gives a guarantee up says so in its table, and the reason
+/// its `@waives` gives under it.
+#[test]
+fn a_waived_guarantee_has_its_reason() {
+    let mut model: serde_json::Value = serde_json::from_str(&model()).unwrap();
+    let wire = &mut model["modules"][0]["units"][2]["wire"];
+    wire["waives"] = true.into();
+    wire["guarantees"][0]["held"] = false.into();
+    wire["guarantees"][0]["causes"] = serde_json::json!(["no handshake"]);
+    wire["guarantees"][0]["reason"] = "the gateway predates \"Comline\"".into();
+    let files = comline_doc_html::render_json(&model.to_string(), &options()).unwrap();
+    let api = &files.iter().find(|f| f.path.to_str() == Some("api.html")).unwrap().contents;
+    assert!(api.contains("<span class=\"given-up\">given up</span></td><td>no handshake</td>"), "{api}");
+    assert!(api.contains("<p><code>@waives</code>: &quot;the gateway predates &quot;Comline&quot;&quot;</p>"), "{api}");
+}
+
 /// A dev build's page: its step, and a link to everything since the last
 /// release; a release's: its changes since the previous release only.
 #[test]

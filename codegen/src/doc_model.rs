@@ -252,7 +252,7 @@ pub struct ProtocolSummary {
     pub format: Choice,
     pub envelope: Choice,
     pub handshake: Choice,
-    pub unverified: bool,
+    pub waives: bool,
     pub guarantees: Vec<GuaranteeRow>,
 }
 
@@ -582,8 +582,8 @@ impl ProtocolSummary {
             .collect()
     }
 
-    /// The `@unverified` reason, when a guarantee was given up with one.
-    pub fn unverified_reason(&self) -> Option<&str> {
+    /// The `@waives` reason, when a guarantee was given up with one.
+    pub fn waives_reason(&self) -> Option<&str> {
         self.guarantees.iter().find_map(|g| g.reason.as_deref())
     }
 }
